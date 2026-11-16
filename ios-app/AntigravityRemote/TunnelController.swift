@@ -75,7 +75,7 @@ final class TunnelController: ObservableObject {
         guard let mgr = manager, hasConfig else { return }
         do {
             var port: Int = 0
-            try mgr.refreshOnForeground(&port)
+            try mgr.refresh(onForeground: &port)
             if port > 0 {
                 socksPort = port
             }

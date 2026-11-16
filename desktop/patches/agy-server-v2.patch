@@ -1,0 +1,538 @@
+diff --git a/cmd/agy-server/doctor.go b/cmd/agy-server/doctor.go
+index 6c68952..8e9e4bf 100644
+--- a/cmd/agy-server/doctor.go
++++ b/cmd/agy-server/doctor.go
+@@ -52,7 +52,7 @@ func doctor(args []string) error {
+ 	c := &checklist{}
+ 
+ 	c.checkDataDir(cfg)
+-	c.checkGeminiConfig()
++	c.checkGeminiConfig(cfg)
+ 	c.checkBinaries(cfg)
+ 	instance := c.checkRunning()
+ 	c.checkPatches(cfg, instance)
+@@ -90,7 +90,7 @@ func (c *checklist) checkDataDir(cfg *config.Config) {
+ 	}
+ }
+ 
+-func (c *checklist) checkGeminiConfig() {
++func (c *checklist) checkGeminiConfig(cfg *config.Config) {
+ 	path := filepath.Join(config.GeminiDir(), "config", "config.json")
+ 
+ 	data, err := os.ReadFile(path)
+@@ -110,6 +110,15 @@ func (c *checklist) checkGeminiConfig() {
+ 		return
+ 	}
+ 
++	if cfg != nil && cfg.DisableOfficialRC {
++		if !parsed.UserSettings.RemoteControlEnabled {
++			c.ok("Official Google remote control is disabled")
++		} else {
++			c.skip("Official Google remote control is currently enabled (agy-server will disable it on start)")
++		}
++		return
++	}
++
+ 	if parsed.UserSettings.RemoteControlEnabled {
+ 		c.ok("Remote control is enabled in Antigravity settings")
+ 	} else {
+diff --git a/cmd/agy-server/run.go b/cmd/agy-server/run.go
+index ba45646..c4d8c7b 100644
+--- a/cmd/agy-server/run.go
++++ b/cmd/agy-server/run.go
+@@ -159,6 +159,7 @@ type runner struct {
+ 	childCmd        *exec.Cmd
+ 	childDone       chan struct{}
+ 	reusedPID       int
++	isReload        bool
+ 	shuttingDown    atomic.Bool
+ 	reloadRequested atomic.Bool
+ }
+@@ -236,6 +237,7 @@ func run(mode runMode, cfg *config.Config) error {
+ 			localSrv:  localSrv,
+ 			authState: authState,
+ 			uploader:  sharedUploader,
++			isReload:  cycle > 0,
+ 		}
+ 		if cycle == 0 {
+ 			r.firstRun = firstRun
+@@ -498,6 +500,18 @@ func (r *runner) start(runCtx context.Context) error {
+ 				updater.RunAutoUpdater(lifecycleCtx, r.cfg, reloadLS, isIdle)
+ 			})
+ 		}
++	} else if r.mode == modeLocal && instance.PID > 0 {
++		watchDone := lsproc.WatchPID(lifecycleCtx, instance.PID, 2*time.Second)
++		if watchDone != nil {
++			go func(done <-chan struct{}) {
++				<-done
++				if !r.shuttingDown.Load() {
++					r.reloadRequested.Store(true)
++					r.shuttingDown.Store(true)
++					stopWithReason("Desktop language server exited; re-attaching…")
++				}
++			}(watchDone)
++		}
+ 	}
+ 
+ 	coordinator := signin.New(instance, r.shimURLFile)
+@@ -543,7 +557,7 @@ func (r *runner) start(runCtx context.Context) error {
+ 
+ 	r.printReady(publicPort, controlURL, r.announceGenerated, signedIn)
+ 
+-	if r.mode == modeLocal && controlURL != "" {
++	if r.mode == modeLocal && controlURL != "" && !r.cfg.NoOpenBrowser {
+ 		go openBrowser(controlURL)
+ 	}
+ 
+@@ -599,6 +613,22 @@ func listen(host string, port int) (net.Listener, error) {
+ }
+ 
+ func (r *runner) syncRemoteControlSetting() {
++	if os.Getenv("AGY_SKIP_GEMINI_CONFIG_SYNC") == "1" {
++		return
++	}
++	if r.cfg != nil && r.cfg.DisableOfficialRC {
++		changed, err := lsproc.DisableRemoteControl(config.GeminiDir())
++		switch {
++		case err == nil && changed:
++			step("Disabled official Google remote control in Antigravity settings")
++		case errors.Is(err, lsproc.ErrConfigMissing):
++			return
++		case err != nil:
++			warn("%v", err)
++		}
++		return
++	}
++
+ 	changed, err := lsproc.EnableRemoteControl(config.GeminiDir())
+ 
+ 	switch {
+@@ -624,6 +654,16 @@ func (r *runner) resolveLanguageServer(ctx context.Context) (*lsproc.Instance, e
+ 		return instance, nil
+ 	}
+ 
++	if r.isReload {
++		info("Waiting for Antigravity desktop language server to restart…")
++		if instance, err := lsproc.WaitForMatching(ctx, 15*time.Second, lsproc.Filter{}, nil); err == nil {
++			return instance, nil
++		}
++		if ctx.Err() != nil {
++			return nil, ctx.Err()
++		}
++	}
++
+ 	info("Antigravity is not running yet, starting the app…")
+ 
+ 	if err := lsproc.LaunchDesktopApp(); err != nil {
+diff --git a/internal/assets/assets.go b/internal/assets/assets.go
+index ff1c3f6..379b384 100644
+--- a/internal/assets/assets.go
++++ b/internal/assets/assets.go
+@@ -29,6 +29,7 @@ var routes = map[string]asset{
+ 	"/apple-touch-icon.png":              {"files/apple-touch-icon.png", "image/png"},
+ 	"/apple-touch-icon-precomposed.png":  {"files/apple-touch-icon.png", "image/png"},
+ 	"/assets/image/antigravity-logo.png": {"files/logo.png", "image/png"},
++	"/manifest.webmanifest":              {"files/manifest.webmanifest", "application/manifest+json"},
+ }
+ 
+ // IsPublicPath reports whether a path may be served without authentication. These
+diff --git a/internal/assets/assets_test.go b/internal/assets/assets_test.go
+new file mode 100644
+index 0000000..3313315
+--- /dev/null
++++ b/internal/assets/assets_test.go
+@@ -0,0 +1,33 @@
++package assets
++
++import (
++	"encoding/json"
++	"net/http"
++	"net/http/httptest"
++	"testing"
++)
++
++func TestManifestWebAppServedPublicly(t *testing.T) {
++	if !IsPublicPath("/manifest.webmanifest") {
++		t.Fatal("expected /manifest.webmanifest to be public")
++	}
++
++	req := httptest.NewRequest(http.MethodGet, "/manifest.webmanifest", nil)
++	rec := httptest.NewRecorder()
++	Handler().ServeHTTP(rec, req)
++
++	if rec.Code != http.StatusOK {
++		t.Fatalf("GET /manifest.webmanifest = %d, want 200", rec.Code)
++	}
++	if ct := rec.Header().Get("Content-Type"); ct != "application/manifest+json" {
++		t.Fatalf("Content-Type = %q, want application/manifest+json", ct)
++	}
++
++	var doc map[string]any
++	if err := json.Unmarshal(rec.Body.Bytes(), &doc); err != nil {
++		t.Fatalf("manifest is not valid JSON: %v", err)
++	}
++	if doc["display"] != "standalone" {
++		t.Fatalf("display = %v, want standalone", doc["display"])
++	}
++}
+diff --git a/internal/assets/files/manifest.webmanifest b/internal/assets/files/manifest.webmanifest
+new file mode 100644
+index 0000000..09ba406
+--- /dev/null
++++ b/internal/assets/files/manifest.webmanifest
+@@ -0,0 +1,21 @@
++{
++  "name": "Antigravity Remote",
++  "short_name": "Antigravity",
++  "start_url": "/",
++  "scope": "/",
++  "display": "standalone",
++  "background_color": "#111111",
++  "theme_color": "#111111",
++  "icons": [
++    {
++      "src": "/apple-touch-icon.png",
++      "sizes": "180x180",
++      "type": "image/png"
++    },
++    {
++      "src": "/assets/image/antigravity-logo.png",
++      "sizes": "512x512",
++      "type": "image/png"
++    }
++  ]
++}
+diff --git a/internal/config/config.go b/internal/config/config.go
+index dd205fe..4650f85 100644
+--- a/internal/config/config.go
++++ b/internal/config/config.go
+@@ -25,16 +25,18 @@ const (
+ // Config is the resolved configuration. It is persisted to config.json by the
+ // config command so a service can start with no arguments.
+ type Config struct {
+-	Port            int      `json:"port"`
+-	BindAddr        string   `json:"bind_addr"`
+-	PublicURL       string   `json:"public_url,omitempty"`
+-	WorkspaceRoot   string   `json:"workspace_root,omitempty"`
+-	SessionDays     int      `json:"session_days"`
+-	TrustedProxies  []string `json:"trusted_proxies,omitempty"`
+-	MobileUX        bool     `json:"mobile_ux"`
+-	DisabledPatches []string `json:"disabled_patches,omitempty"`
+-	LanguageServer  string   `json:"language_server,omitempty"`
+-	IDEVersion      string   `json:"ide_version,omitempty"`
++	Port              int      `json:"port"`
++	BindAddr          string   `json:"bind_addr"`
++	PublicURL         string   `json:"public_url,omitempty"`
++	WorkspaceRoot     string   `json:"workspace_root,omitempty"`
++	SessionDays       int      `json:"session_days"`
++	TrustedProxies    []string `json:"trusted_proxies,omitempty"`
++	MobileUX          bool     `json:"mobile_ux"`
++	DisableOfficialRC bool     `json:"disable_official_rc"`
++	NoOpenBrowser     bool     `json:"no_open_browser"`
++	DisabledPatches   []string `json:"disabled_patches,omitempty"`
++	LanguageServer    string   `json:"language_server,omitempty"`
++	IDEVersion        string   `json:"ide_version,omitempty"`
+ 
+ 	// Debug comes from AGY_DEBUG only, and is deliberately not persisted: it turns
+ 	// on the mobile geometry tracer, which is meant for one session at a time, and
+@@ -62,11 +64,13 @@ type Config struct {
+ // Default returns the configuration used when nothing has been set.
+ func Default() *Config {
+ 	return &Config{
+-		Port:        DefaultPort,
+-		BindAddr:    DefaultBindAddr,
+-		SessionDays: int(DefaultSessionTTL.Hours() / 24),
+-		MobileUX:    true,
+-		dir:         DefaultDir(),
++		Port:              DefaultPort,
++		BindAddr:          DefaultBindAddr,
++		SessionDays:       int(DefaultSessionTTL.Hours() / 24),
++		MobileUX:          true,
++		DisableOfficialRC: true,
++		NoOpenBrowser:     true,
++		dir:               DefaultDir(),
+ 	}
+ }
+ 
+@@ -322,6 +326,27 @@ func (c *Config) applyEnv() {
+ 			c.SessionDays = n
+ 		}
+ 	}
++	if v, ok := os.LookupEnv("AGY_DISABLE_OFFICIAL_RC"); ok {
++		if b, valid := parseEnvBool(v); valid {
++			c.DisableOfficialRC = b
++		}
++	}
++	if v, ok := os.LookupEnv("AGY_NO_OPEN_BROWSER"); ok {
++		if b, valid := parseEnvBool(v); valid {
++			c.NoOpenBrowser = b
++		}
++	}
++}
++
++func parseEnvBool(raw string) (bool, bool) {
++	switch strings.ToLower(strings.TrimSpace(raw)) {
++	case "1", "true", "yes", "on":
++		return true, true
++	case "0", "false", "no", "off":
++		return false, true
++	default:
++		return false, false
++	}
+ }
+ 
+ func splitList(v string) []string {
+@@ -336,16 +361,18 @@ func splitList(v string) []string {
+ }
+ 
+ type persistedConfig struct {
+-	Port            int       `json:"port"`
+-	BindAddr        string    `json:"bind_addr"`
+-	PublicURL       string    `json:"public_url,omitempty"`
+-	WorkspaceRoot   string    `json:"workspace_root,omitempty"`
+-	SessionDays     int       `json:"session_days"`
+-	TrustedProxies  *[]string `json:"trusted_proxies,omitempty"`
+-	MobileUX        bool      `json:"mobile_ux"`
+-	DisabledPatches []string  `json:"disabled_patches,omitempty"`
+-	LanguageServer  string    `json:"language_server,omitempty"`
+-	IDEVersion      string    `json:"ide_version,omitempty"`
++	Port              int       `json:"port"`
++	BindAddr          string    `json:"bind_addr"`
++	PublicURL         string    `json:"public_url,omitempty"`
++	WorkspaceRoot     string    `json:"workspace_root,omitempty"`
++	SessionDays       int       `json:"session_days"`
++	TrustedProxies    *[]string `json:"trusted_proxies,omitempty"`
++	MobileUX          bool      `json:"mobile_ux"`
++	DisableOfficialRC bool      `json:"disable_official_rc"`
++	NoOpenBrowser     bool      `json:"no_open_browser"`
++	DisabledPatches   []string  `json:"disabled_patches,omitempty"`
++	LanguageServer    string    `json:"language_server,omitempty"`
++	IDEVersion        string    `json:"ide_version,omitempty"`
+ }
+ 
+ // Save writes config.json atomically with owner-only permissions.
+@@ -361,16 +388,18 @@ func (c *Config) Save() error {
+ 		tp = &copied
+ 	}
+ 	disk := persistedConfig{
+-		Port:            c.Port,
+-		BindAddr:        c.BindAddr,
+-		PublicURL:       c.PublicURL,
+-		WorkspaceRoot:   c.WorkspaceRoot,
+-		SessionDays:     c.SessionDays,
+-		TrustedProxies:  tp,
+-		MobileUX:        c.MobileUX,
+-		DisabledPatches: c.DisabledPatches,
+-		LanguageServer:  c.LanguageServer,
+-		IDEVersion:      c.IDEVersion,
++		Port:              c.Port,
++		BindAddr:          c.BindAddr,
++		PublicURL:         c.PublicURL,
++		WorkspaceRoot:     c.WorkspaceRoot,
++		SessionDays:       c.SessionDays,
++		TrustedProxies:    tp,
++		MobileUX:          c.MobileUX,
++		DisableOfficialRC: c.DisableOfficialRC,
++		NoOpenBrowser:     c.NoOpenBrowser,
++		DisabledPatches:   c.DisabledPatches,
++		LanguageServer:    c.LanguageServer,
++		IDEVersion:        c.IDEVersion,
+ 	}
+ 	data, err := json.MarshalIndent(disk, "", "  ")
+ 	c.runtimeMu.RUnlock()
+diff --git a/internal/config/config_test.go b/internal/config/config_test.go
+index 77faafb..493cd96 100644
+--- a/internal/config/config_test.go
++++ b/internal/config/config_test.go
+@@ -90,3 +90,45 @@ func TestNormalizeWorkspacePath(t *testing.T) {
+ 		t.Fatalf("NormalizeWorkspacePath(./rel-dir) = %q, want absolute path ending in rel-dir", rel)
+ 	}
+ }
++
++func TestCustomBooleanDefaultsAndOverrides(t *testing.T) {
++	dir := t.TempDir()
++	t.Setenv("AGY_HOME", dir)
++
++	// 1. Omitted fields in config.json default to true.
++	if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte(`{"port":8765,"bind_addr":"10.8.0.2"}`), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	cfgOmitted, err := Load()
++	if err != nil {
++		t.Fatal(err)
++	}
++	if !cfgOmitted.DisableOfficialRC || !cfgOmitted.NoOpenBrowser {
++		t.Fatalf("omitted keys should default to true, got DisableOfficialRC=%v NoOpenBrowser=%v", cfgOmitted.DisableOfficialRC, cfgOmitted.NoOpenBrowser)
++	}
++
++	// 2. Explicit false persists and loads back as false.
++	cfgOmitted.DisableOfficialRC = false
++	cfgOmitted.NoOpenBrowser = false
++	if err := cfgOmitted.Save(); err != nil {
++		t.Fatal(err)
++	}
++	cfgFalse, err := Load()
++	if err != nil {
++		t.Fatal(err)
++	}
++	if cfgFalse.DisableOfficialRC || cfgFalse.NoOpenBrowser {
++		t.Fatalf("explicit false did not round-trip, got DisableOfficialRC=%v NoOpenBrowser=%v", cfgFalse.DisableOfficialRC, cfgFalse.NoOpenBrowser)
++	}
++
++	// 3. Env overrides take precedence over disk values.
++	t.Setenv("AGY_DISABLE_OFFICIAL_RC", "true")
++	t.Setenv("AGY_NO_OPEN_BROWSER", "1")
++	cfgEnvTrue, err := Load()
++	if err != nil {
++		t.Fatal(err)
++	}
++	if !cfgEnvTrue.DisableOfficialRC || !cfgEnvTrue.NoOpenBrowser {
++		t.Fatalf("env true override failed, got DisableOfficialRC=%v NoOpenBrowser=%v", cfgEnvTrue.DisableOfficialRC, cfgEnvTrue.NoOpenBrowser)
++	}
++}
+diff --git a/internal/lsproc/geminiconfig.go b/internal/lsproc/geminiconfig.go
+index d695b28..b103803 100644
+--- a/internal/lsproc/geminiconfig.go
++++ b/internal/lsproc/geminiconfig.go
+@@ -76,3 +76,44 @@ func EnableRemoteControl(geminiDir string) (changed bool, err error) {
+ 	}
+ 	return true, nil
+ }
++
++// DisableRemoteControl ensures remoteControlEnabled is false in Antigravity's
++// settings, reporting whether anything changed. It returns ErrConfigMissing when
++// the settings file does not exist yet.
++func DisableRemoteControl(geminiDir string) (changed bool, err error) {
++	path := filepath.Join(geminiDir, "config", "config.json")
++
++	data, err := os.ReadFile(path)
++	if err != nil {
++		if os.IsNotExist(err) {
++			return false, ErrConfigMissing
++		}
++		return false, err
++	}
++
++	var cfg map[string]any
++	if err := json.Unmarshal(data, &cfg); err != nil {
++		return false, fmt.Errorf("parse %s: %w", path, err)
++	}
++
++	settings, ok := cfg["userSettings"].(map[string]any)
++	if !ok {
++		return false, nil
++	}
++
++	enabled, hasKey := settings["remoteControlEnabled"].(bool)
++	if !hasKey || !enabled {
++		return false, nil
++	}
++
++	settings["remoteControlEnabled"] = false
++
++	out, err := json.MarshalIndent(cfg, "", "  ")
++	if err != nil {
++		return false, err
++	}
++	if err := os.WriteFile(path, append(out, '\n'), 0o644); err != nil {
++		return false, err
++	}
++	return true, nil
++}
+diff --git a/internal/lsproc/geminiconfig_test.go b/internal/lsproc/geminiconfig_test.go
+new file mode 100644
+index 0000000..e261fa4
+--- /dev/null
++++ b/internal/lsproc/geminiconfig_test.go
+@@ -0,0 +1,57 @@
++package lsproc
++
++import (
++	"encoding/json"
++	"errors"
++	"os"
++	"path/filepath"
++	"testing"
++)
++
++func TestDisableRemoteControl(t *testing.T) {
++	dir := t.TempDir()
++
++	changed, err := DisableRemoteControl(dir)
++	if !errors.Is(err, ErrConfigMissing) || changed {
++		t.Fatalf("missing file: got changed=%v err=%v, want false, ErrConfigMissing", changed, err)
++	}
++
++	cfgDir := filepath.Join(dir, "config")
++	if err := os.MkdirAll(cfgDir, 0o755); err != nil {
++		t.Fatal(err)
++	}
++	cfgPath := filepath.Join(cfgDir, "config.json")
++	initial := "{\n  \"userSettings\": {\n    \"remoteControlEnabled\": true,\n    \"themeMode\": \"dark\"\n  },\n  \"plugins\": [\"superpowers\"]\n}\n"
++	if err := os.WriteFile(cfgPath, []byte(initial), 0o644); err != nil {
++		t.Fatal(err)
++	}
++
++	changed, err = DisableRemoteControl(dir)
++	if err != nil || !changed {
++		t.Fatalf("first disable: got changed=%v err=%v, want true, nil", changed, err)
++	}
++
++	raw, err := os.ReadFile(cfgPath)
++	if err != nil {
++		t.Fatal(err)
++	}
++	var parsed map[string]any
++	if err := json.Unmarshal(raw, &parsed); err != nil {
++		t.Fatal(err)
++	}
++	us := parsed["userSettings"].(map[string]any)
++	if us["remoteControlEnabled"] != false {
++		t.Fatalf("remoteControlEnabled = %v, want false", us["remoteControlEnabled"])
++	}
++	if us["themeMode"] != "dark" {
++		t.Fatalf("themeMode lost: %v", us["themeMode"])
++	}
++	if plugins, ok := parsed["plugins"].([]any); !ok || len(plugins) != 1 || plugins[0] != "superpowers" {
++		t.Fatalf("top-level plugins key lost: %v", parsed["plugins"])
++	}
++
++	changed, err = DisableRemoteControl(dir)
++	if err != nil || changed {
++		t.Fatalf("second disable: got changed=%v err=%v, want false, nil", changed, err)
++	}
++}
+diff --git a/internal/patches/patches_test.go b/internal/patches/patches_test.go
+index 8db91d2..a3858a3 100644
+--- a/internal/patches/patches_test.go
++++ b/internal/patches/patches_test.go
+@@ -366,6 +366,11 @@ func TestHTMLInjection(t *testing.T) {
+ 		`id="agy-signin-banner"`,
+ 		`/__agy/api/signin/status`,
+ 		`href="/apple-touch-icon.png"`,
++		`href="/manifest.webmanifest"`,
++		`name="apple-mobile-web-app-capable" content="yes"`,
++		`name="apple-mobile-web-app-status-bar-style" content="black-translucent"`,
++		`name="apple-mobile-web-app-title" content="Antigravity"`,
++		`name="theme-color" content="#111111"`,
+ 		`src="/main.js?agy=testkey"`,
+ 		`div[data-testid="user-input-step"] div.bg-card:has(.user-input-buttons-container)`,
+ 		`div[data-testid="user-input-step"] div.bg-card:has([data-testid="queued-decorators"])`,
+diff --git a/internal/patches/registry.go b/internal/patches/registry.go
+index 6824216..d76a4ea 100644
+--- a/internal/patches/registry.go
++++ b/internal/patches/registry.go
+@@ -1626,7 +1626,12 @@ func jsString(s string) string {
+ }
+ 
+ const appIcons = `<link rel="icon" type="image/x-icon" href="/favicon.ico">
+-<link rel="apple-touch-icon" href="/apple-touch-icon.png">`
++<link rel="apple-touch-icon" href="/apple-touch-icon.png">
++<link rel="manifest" href="/manifest.webmanifest">
++<meta name="apple-mobile-web-app-capable" content="yes">
++<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
++<meta name="apple-mobile-web-app-title" content="Antigravity">
++<meta name="theme-color" content="#111111">`
+ 
+ const touchAction = `<style id="agy-touch-action">
+ @media (pointer: coarse) {

@@ -1,0 +1,13 @@
+{
+  "port": 8765,
+  "bind_addr": "10.8.0.2",
+  "public_url": "https://10.8.0.1",
+  "workspace_root": "D:\\Workspaces",
+  "session_days": 30,
+  "trusted_proxies": [
+    "10.8.0.1/32"
+  ],
+  "mobile_ux": true,
+  "disable_official_rc": true,
+  "no_open_browser": true
+}

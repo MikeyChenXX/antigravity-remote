@@ -1,0 +1,22 @@
+<service>
+  <id>AgyServer</id>
+  <name>Antigravity Remote Server (agy-server)</name>
+  <description>Self-hosted Antigravity Web UI proxy bound to WireGuard 10.8.0.2:8765</description>
+  <executable>%BASE%\..\bin\agy-server.exe</executable>
+  <workingdirectory>%BASE%\..\bin</workingdirectory>
+  <startmode>Automatic</startmode>
+  <delayedAutoStart>true</delayedAutoStart>
+  <onfailure action="restart" delay="5 sec" />
+  <onfailure action="restart" delay="10 sec" />
+  <onfailure action="restart" delay="30 sec" />
+  <resetfailure>1 hour</resetfailure>
+  <env name="USERPROFILE" value="__USERPROFILE__" />
+  <env name="HOME" value="__USERPROFILE__" />
+  <env name="LOCALAPPDATA" value="__LOCALAPPDATA__" />
+  <env name="AGY_HOME" value="__AGY_HOME__" />
+  <logpath>%BASE%\logs</logpath>
+  <log mode="roll-by-size">
+    <sizeThreshold>10240</sizeThreshold>
+    <keepFiles>5</keepFiles>
+  </log>
+</service>

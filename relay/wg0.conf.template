@@ -1,0 +1,17 @@
+# WireGuard Server Configuration Template (/etc/wireguard/wg0.conf)
+# Generated automatically by setup-ecs.sh — do not commit real keys!
+
+[Interface]
+Address = 10.8.0.1/24
+ListenPort = __WG_PORT__
+PrivateKey = __SERVER_PRIVATE_KEY__
+
+# Peer 1: Windows 11 Desktop (agy-server host)
+[Peer]
+PublicKey = __DESKTOP_PUBLIC_KEY__
+AllowedIPs = 10.8.0.2/32
+
+# Peer 2: iOS Self-Signed App (in-process wireguard-go netstack)
+[Peer]
+PublicKey = __IOS_PUBLIC_KEY__
+AllowedIPs = 10.8.0.3/32

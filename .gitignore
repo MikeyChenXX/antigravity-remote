@@ -1,0 +1,29 @@
+# Secrets, keys, certificates, and runtime state
+.env
+*.env
+*.key
+*.pem
+*.crt
+*.p12
+*.mobileprovision
+*credentials*.json
+*sessions*.json
+csrf-token.txt
+*wg0.conf
+ios-tunnel-config.json
+
+# Cloned/upstream source and build artifacts
+desktop/agy-server-src/
+desktop/bin/*.exe
+desktop/bundle/
+desktop/winsw/WinSW.exe
+desktop/winsw/AgyServer-service.exe
+desktop/winsw/AgyServer-service.xml
+desktop/winsw/logs/
+ios-app/Frameworks/
+ios-app/*.xcodeproj/
+ios-app/build/
+*.ipa
+
+# Local agent / IDE tooling state
+.claude/

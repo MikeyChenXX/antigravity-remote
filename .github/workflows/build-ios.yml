@@ -1,0 +1,72 @@
+name: Build iOS Unsigned IPA
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'ios-app/**'
+      - '.github/workflows/build-ios.yml'
+
+jobs:
+  build-ios:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.24.x'
+
+      - name: Install gomobile and xcodegen
+        run: |
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+          MOB_VER=$(cd ios-app/TunnelCore && go list -m -f '{{.Version}}' golang.org/x/mobile)
+          go install "golang.org/x/mobile/cmd/gomobile@${MOB_VER}"
+          go install "golang.org/x/mobile/cmd/gobind@${MOB_VER}"
+          "$(go env GOPATH)/bin/gomobile" init
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+
+      - name: Test TunnelCore Go module
+        working-directory: ios-app/TunnelCore
+        run: |
+          go test -v -ldflags="-checklinkname=0" ./...
+
+      - name: Build TunnelCore XCFramework
+        working-directory: ios-app/TunnelCore
+        run: |
+          mkdir -p ../Frameworks
+          gomobile bind -target=ios -iosversion=17.0 -ldflags="-s -w -checklinkname=0" -o ../Frameworks/TunnelCore.xcframework .
+
+      - name: Generate Xcode project and build unsigned app
+        working-directory: ios-app
+        run: |
+          xcodegen generate
+          xcodebuild \
+            -project AntigravityRemote.xcodeproj \
+            -scheme AntigravityRemote \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            build
+
+      - name: Package unsigned IPA
+        working-directory: ios-app
+        run: |
+          mkdir -p build/ipa/Payload
+          cp -R build/Build/Products/Release-iphoneos/AntigravityRemote.app build/ipa/Payload/
+          cd build/ipa
+          zip -qry ../../AntigravityRemote-unsigned.ipa Payload
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AntigravityRemote-unsigned-ipa
+          path: ios-app/AntigravityRemote-unsigned.ipa
+          if-no-files-found: error

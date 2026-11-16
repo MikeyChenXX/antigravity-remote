@@ -89,6 +89,7 @@ gen_keypair() {
 gen_keypair "server"
 gen_keypair "desktop"
 gen_keypair "ios"
+gen_keypair "android"
 
 SERVER_PRIV="$(tr -d '\r\n' < /etc/wireguard/keys/server.key)"
 SERVER_PUB="$(tr -d '\r\n' < /etc/wireguard/keys/server.pub)"
@@ -96,6 +97,8 @@ DESKTOP_PRIV="$(tr -d '\r\n' < /etc/wireguard/keys/desktop.key)"
 DESKTOP_PUB="$(tr -d '\r\n' < /etc/wireguard/keys/desktop.pub)"
 IOS_PRIV="$(tr -d '\r\n' < /etc/wireguard/keys/ios.key)"
 IOS_PUB="$(tr -d '\r\n' < /etc/wireguard/keys/ios.pub)"
+ANDROID_PRIV="$(tr -d '\r\n' < /etc/wireguard/keys/android.key)"
+ANDROID_PUB="$(tr -d '\r\n' < /etc/wireguard/keys/android.pub)"
 
 cat >/etc/wireguard/wg0.conf <<EOF
 [Interface]
@@ -110,6 +113,10 @@ AllowedIPs = 10.8.0.2/32
 [Peer]
 PublicKey = ${IOS_PUB}
 AllowedIPs = 10.8.0.3/32
+
+[Peer]
+PublicKey = ${ANDROID_PUB}
+AllowedIPs = 10.8.0.4/32
 EOF
 chmod 600 /etc/wireguard/wg0.conf
 
@@ -226,6 +233,19 @@ cat >"${BUNDLE_DIR}/ios-tunnel-config.json" <<EOF
 }
 EOF
 chmod 600 "${BUNDLE_DIR}/ios-tunnel-config.json"
+
+cat >"${BUNDLE_DIR}/android-tunnel-config.json" <<EOF
+{
+  "endpoint": "${PUBLIC_IP}:${WG_PORT}",
+  "clientPrivateKey": "${ANDROID_PRIV}",
+  "serverPublicKey": "${SERVER_PUB}",
+  "clientAddress": "10.8.0.4",
+  "targetURL": "https://10.8.0.1",
+  "preferredPort": 10808,
+  "mtu": 1280
+}
+EOF
+chmod 600 "${BUNDLE_DIR}/android-tunnel-config.json"
 
 echo ""
 echo "=== ECS Relay Ready ==="

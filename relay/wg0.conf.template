@@ -15,3 +15,8 @@ AllowedIPs = 10.8.0.2/32
 [Peer]
 PublicKey = __IOS_PUBLIC_KEY__
 AllowedIPs = 10.8.0.3/32
+
+# Peer 3: Android App (in-process wireguard-go netstack)
+[Peer]
+PublicKey = __ANDROID_PUBLIC_KEY__
+AllowedIPs = 10.8.0.4/32

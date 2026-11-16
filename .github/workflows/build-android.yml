@@ -1,0 +1,133 @@
+name: Build Android Signed APK
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'android-app/**'
+      - 'ios-app/TunnelCore/**'
+      - '.github/workflows/build-android.yml'
+
+jobs:
+  build-android:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.24.x'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.10.2'
+
+      - name: Build TunnelCore.aar with gomobile
+        run: |
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+          MOB_VER=$(cd ios-app/TunnelCore && go list -m -f '{{.Version}}' golang.org/x/mobile)
+          go install "golang.org/x/mobile/cmd/gomobile@${MOB_VER}"
+          go install "golang.org/x/mobile/cmd/gobind@${MOB_VER}"
+
+          export ANDROID_HOME="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          export ANDROID_NDK_HOME="$(ls -1d "$ANDROID_HOME/ndk/"* | sort -V | tail -n 1)"
+          echo "Using ANDROID_HOME=$ANDROID_HOME"
+          echo "Using ANDROID_NDK_HOME=$ANDROID_NDK_HOME"
+
+          "$(go env GOPATH)/bin/gomobile" init
+          mkdir -p android-app/app/libs
+          cd ios-app/TunnelCore
+          "$(go env GOPATH)/bin/gomobile" bind \
+            -target=android/arm64,android/arm,android/amd64 \
+            -androidapi 26 \
+            -javapkg=com.jiannuoc.antigravityremote \
+            -ldflags="-s -w -checklinkname=0" \
+            -o ../../android-app/app/libs/TunnelCore.aar \
+            ./
+          cd ../..
+          unzip -p android-app/app/libs/TunnelCore.aar classes.jar > /tmp/tc.jar
+          javap -cp /tmp/tc.jar com.jiannuoc.antigravityremote.tunnelcore.Tunnelcore com.jiannuoc.antigravityremote.tunnelcore.Manager
+          rm -f /tmp/tc.jar
+
+      - name: Inject pre-trusted Caddy root CA if configured
+        env:
+          AGY_ROOT_CA_PEM: ${{ secrets.AGY_ROOT_CA_PEM }}
+        run: |
+          if [ -n "$AGY_ROOT_CA_PEM" ]; then
+            mkdir -p android-app/app/src/main/res/raw
+            printf '%s\n' "$AGY_ROOT_CA_PEM" > android-app/app/src/main/res/raw/agy_root_ca.pem
+            cat > android-app/app/src/main/res/xml/network_security_config.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <network-security-config>
+              <base-config cleartextTrafficPermitted="false">
+                  <trust-anchors>
+                      <certificates src="@raw/agy_root_ca" />
+                      <certificates src="system" />
+                      <certificates src="user" />
+                  </trust-anchors>
+              </base-config>
+          </network-security-config>
+          EOF
+            echo "Injected AGY_ROOT_CA_PEM into @raw/agy_root_ca"
+          else
+            echo "AGY_ROOT_CA_PEM secret is empty; using system + user trust anchors only."
+          fi
+
+      - name: Prepare Android release signing keystore
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          mkdir -p "${RUNNER_TEMP}/signing"
+          KS_PATH="${RUNNER_TEMP}/signing/android-release.p12"
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$ANDROID_KEYSTORE_PASSWORD" ]; then
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$KS_PATH"
+            KS_PASS="$ANDROID_KEYSTORE_PASSWORD"
+            echo "Loaded persistent PKCS12 keystore from secret."
+          else
+            KS_PASS="ephemeral-build-key-change-me"
+            keytool -genkeypair -v \
+              -keystore "$KS_PATH" \
+              -storetype PKCS12 \
+              -storepass "$KS_PASS" \
+              -keypass "$KS_PASS" \
+              -alias agyrelease \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 3650 \
+              -dname "CN=AntigravityRemote,O=Personal,C=CN"
+            echo "Generated ephemeral PKCS12 keystore (secrets not set)."
+          fi
+          echo "ANDROID_KEYSTORE_PATH=${KS_PATH}" >> "$GITHUB_ENV"
+          echo "ANDROID_KEYSTORE_PASSWORD=${KS_PASS}" >> "$GITHUB_ENV"
+          echo "ANDROID_KEY_ALIAS=agyrelease" >> "$GITHUB_ENV"
+
+      - name: Assemble release APK
+        run: gradle -p android-app assembleRelease --no-daemon --stacktrace
+
+      - name: Copy and verify APK signature
+        run: |
+          APK_SRC=$(find android-app/app/build/outputs/apk/release -name "*.apk" | head -n 1)
+          if [ -z "$APK_SRC" ]; then
+            echo "ERROR: release APK not found" >&2
+            exit 1
+          fi
+          cp "$APK_SRC" AntigravityRemote-android.apk
+          BUILD_TOOLS_DIR="$(ls -1d "$ANDROID_HOME/build-tools/"* | sort -V | tail -n 1)"
+          "${BUILD_TOOLS_DIR}/apksigner" verify --verbose AntigravityRemote-android.apk
+
+      - name: Upload signed APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AntigravityRemote-android-apk
+          path: AntigravityRemote-android.apk
+          retention-days: 30

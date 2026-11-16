@@ -10,7 +10,11 @@
 *sessions*.json
 csrf-token.txt
 *wg0.conf
-ios-tunnel-config.json
+*tunnel-config.json
+*.jks
+*.keystore
+*.apk
+*.aar
 
 # Cloned/upstream source and build artifacts
 desktop/agy-server-src/
@@ -24,6 +28,12 @@ ios-app/Frameworks/
 ios-app/*.xcodeproj/
 ios-app/build/
 *.ipa
+android-app/.gradle/
+android-app/build/
+android-app/app/build/
+android-app/app/libs/*.aar
+android-app/app/src/main/res/raw/agy_root_ca.pem
+android-app/local.properties
 
 # Local agent / IDE tooling state
 .claude/

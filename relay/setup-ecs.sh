@@ -60,7 +60,7 @@ apt-get install -y wireguard wireguard-tools ufw curl debian-keyring debian-arch
 
 if ! command -v caddy >/dev/null 2>&1; then
   mkdir -p /usr/share/keyrings
-  curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' | gpg --dearmor -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg
+  curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' | gpg --dearmor --yes -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg
   curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' | tee /etc/apt/sources.list.d/caddy-stable.list >/dev/null
   apt-get update -y
   apt-get install -y caddy
@@ -119,11 +119,13 @@ systemctl restart wg-quick@wg0
 echo "[4/6] Configuring UFW firewall (public: SSH + UDP ${WG_PORT} only; TCP 80/443 blocked)..."
 ufw default deny incoming
 ufw default allow outgoing
+ufw delete allow 80/tcp >/dev/null 2>&1 || true
+ufw delete allow 443/tcp >/dev/null 2>&1 || true
+ufw delete deny 80/tcp >/dev/null 2>&1 || true
+ufw delete deny 443/tcp >/dev/null 2>&1 || true
 ufw allow "${SSH_PORT}/tcp" comment "SSH"
 ufw allow "${WG_PORT}/udp" comment "WireGuard"
-ufw deny 80/tcp comment "Block public HTTP"
-ufw deny 443/tcp comment "Block public HTTPS"
-ufw allow in on wg0 to 10.8.0.1 port 443 proto tcp comment "Caddy over WireGuard only"
+ufw insert 1 allow in on wg0 to 10.8.0.1 port 443 proto tcp comment "Caddy over WireGuard only"
 ufw --force enable
 
 echo "[5/6] Installing Caddyfile and systemd ordering drop-in..."

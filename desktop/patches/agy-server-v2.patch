@@ -37,7 +37,7 @@ index 6c68952..8e9e4bf 100644
  		c.ok("Remote control is enabled in Antigravity settings")
  	} else {
 diff --git a/cmd/agy-server/run.go b/cmd/agy-server/run.go
-index ba45646..c4d8c7b 100644
+index ba45646..0dd3e8d 100644
 --- a/cmd/agy-server/run.go
 +++ b/cmd/agy-server/run.go
 @@ -159,6 +159,7 @@ type runner struct {
@@ -107,7 +107,7 @@ index ba45646..c4d8c7b 100644
  	changed, err := lsproc.EnableRemoteControl(config.GeminiDir())
  
  	switch {
-@@ -624,6 +654,16 @@ func (r *runner) resolveLanguageServer(ctx context.Context) (*lsproc.Instance, e
+@@ -624,6 +654,32 @@ func (r *runner) resolveLanguageServer(ctx context.Context) (*lsproc.Instance, e
  		return instance, nil
  	}
  
@@ -118,6 +118,22 @@ index ba45646..c4d8c7b 100644
 +		}
 +		if ctx.Err() != nil {
 +			return nil, ctx.Err()
++		}
++	}
++
++	if os.Getenv("AGY_NO_LAUNCH_DESKTOP") == "1" {
++		info("Antigravity desktop language server is not running yet; waiting to attach…")
++		ticker := time.NewTicker(5 * time.Second)
++		defer ticker.Stop()
++		for {
++			select {
++			case <-ctx.Done():
++				return nil, ctx.Err()
++			case <-ticker.C:
++				if instance, err := lsproc.Find(); err == nil {
++					return instance, nil
++				}
++			}
 +		}
 +	}
 +

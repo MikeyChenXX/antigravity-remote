@@ -26,7 +26,7 @@ $agyHome = Join-Path $env:USERPROFILE '.agy-remote'
 if (-not (Test-Path $agyHome)) {
     New-Item -ItemType Directory -Path $agyHome -Force | Out-Null
 }
-icacls $agyHome /inheritance:r /grant:r "$($env:USERNAME):(OI)(CI)(F)" | Out-Null
+icacls $agyHome /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)(F)" "*S-1-5-32-544:(OI)(CI)(F)" "$($env:USERNAME):(OI)(CI)(F)" | Out-Null
 
 $targetCfgPath = Join-Path $agyHome 'config.json'
 if ((Test-Path $targetCfgPath) -and -not $Force) {
@@ -37,7 +37,7 @@ if ((Test-Path $targetCfgPath) -and -not $Force) {
     $jsonOut = ($cfgObj | ConvertTo-Json -Depth 5) + "`n"
     $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
     [IO.File]::WriteAllText($targetCfgPath, $jsonOut, $utf8NoBom)
-    icacls $targetCfgPath /inheritance:r /grant:r "$($env:USERNAME):(R,W)" | Out-Null
+    icacls $targetCfgPath /inheritance:r /grant:r "*S-1-5-18:(F)" "*S-1-5-32-544:(F)" "$($env:USERNAME):(R,W)" | Out-Null
     Write-Host "[OK] Wrote $targetCfgPath (bind 10.8.0.2:8765, workspace_root=$WorkspaceRoot)"
 }
 

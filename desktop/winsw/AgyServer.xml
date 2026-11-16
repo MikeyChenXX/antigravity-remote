@@ -6,6 +6,7 @@
   <workingdirectory>%BASE%\..\bin</workingdirectory>
   <startmode>Automatic</startmode>
   <delayedAutoStart>true</delayedAutoStart>
+  <depend>WireGuardTunnel$desktop-wg0</depend>
   <onfailure action="restart" delay="5 sec" />
   <onfailure action="restart" delay="10 sec" />
   <onfailure action="restart" delay="30 sec" />
@@ -14,6 +15,7 @@
   <env name="HOME" value="__USERPROFILE__" />
   <env name="LOCALAPPDATA" value="__LOCALAPPDATA__" />
   <env name="AGY_HOME" value="__AGY_HOME__" />
+  <env name="AGY_NO_LAUNCH_DESKTOP" value="1" />
   <logpath>%BASE%\logs</logpath>
   <log mode="roll-by-size">
     <sizeThreshold>10240</sizeThreshold>

@@ -1,0 +1,5340 @@
+diff --git a/cmd/agy-pc/engine.go b/cmd/agy-pc/engine.go
+new file mode 100644
+index 0000000..66bc2c6
+--- /dev/null
++++ b/cmd/agy-pc/engine.go
+@@ -0,0 +1,916 @@
++package main
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"net"
++	"net/http"
++	"os"
++	"runtime"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"time"
++
++	"github.com/AFSlayer/antigravity-server/internal/assets"
++	"github.com/AFSlayer/antigravity-server/internal/auth"
++	"github.com/AFSlayer/antigravity-server/internal/config"
++	"github.com/AFSlayer/antigravity-server/internal/coordclient"
++	"github.com/AFSlayer/antigravity-server/internal/loopback"
++	"github.com/AFSlayer/antigravity-server/internal/lsproc"
++	"github.com/AFSlayer/antigravity-server/internal/patches"
++	"github.com/AFSlayer/antigravity-server/internal/proxy"
++	"github.com/AFSlayer/antigravity-server/internal/rules"
++	"github.com/AFSlayer/antigravity-server/internal/signin"
++	"github.com/AFSlayer/antigravity-server/internal/systray"
++	"github.com/AFSlayer/antigravity-server/internal/ui"
++	"github.com/AFSlayer/antigravity-server/internal/upload"
++	"github.com/AFSlayer/antigravity-server/internal/wgtunnel"
++)
++
++type pcEngine struct {
++	cfg       *config.Config
++	localPort int
++
++	creds         *auth.Credentials
++	sessions      *auth.SessionStore
++	authenticator *auth.Authenticator
++	replay        *coordclient.ReplayCache
++	uploader      *upload.Uploader
++	tracker       *patches.Tracker
++
++	activeProxy atomic.Pointer[proxy.Proxy]
++	activeMux   atomic.Pointer[http.Handler]
++
++	mu           sync.RWMutex
++	account      *coordclient.AccountState
++	tunnel       *wgtunnel.Tunnel
++	tunnelClient *http.Client
++	tunnelSrv    *http.Server
++	tunnelLn     net.Listener
++	tunnelState  string // "stopped", "connecting", "connected", "paused", "error"
++	lsState      string // "waiting", "connected", "paused"
++	lsPort       int
++	paused       bool
++	lastError    string
++	devices      []coordclient.DeviceInfo
++	tray         *systray.Tray
++	openPanelFn  func()
++
++	ctx          context.Context
++	cancel       context.CancelFunc
++	wg           sync.WaitGroup
++	wakeCh       chan struct{}
++	tunnelSyncCh chan struct{}
++	lsReloadCh   chan struct{}
++}
++
++func newPCEngine(cfg *config.Config, localPort int) (*pcEngine, error) {
++	creds, _, err := auth.LoadOrCreateCredentials(cfg.Path("credentials.json"), os.Getenv("AGY_PASSWORD"))
++	if err != nil {
++		return nil, err
++	}
++	sessions, err := auth.NewSessionStore(cfg.Path("sessions.json"), cfg.SessionTTL())
++	if err != nil {
++		return nil, err
++	}
++	trusted, err := cfg.TrustedProxyNets()
++	if err != nil {
++		return nil, err
++	}
++
++	ctx, cancel := context.WithCancel(context.Background())
++	eng := &pcEngine{
++		cfg:          cfg,
++		localPort:    localPort,
++		creds:        creds,
++		sessions:     sessions,
++		replay:       coordclient.NewReplayCache(),
++		uploader:     upload.New(upload.Options{WorkspaceRoot: cfg.EffectiveWorkspaceRoot(), TTL: upload.DefaultTTL}),
++		tracker:      patches.NewTracker(),
++		tunnelState:  "stopped",
++		lsState:      "waiting",
++		ctx:          ctx,
++		cancel:       cancel,
++		wakeCh:       make(chan struct{}, 1),
++		tunnelSyncCh: make(chan struct{}, 4),
++		lsReloadCh:   make(chan struct{}, 4),
++	}
++
++	eng.authenticator = auth.New(auth.Options{
++		Credentials: creds,
++		Sessions:    sessions,
++		Trusted:     trusted,
++		PublicURL:   cfg.PublicURL,
++		LoginPage:   ui.LoginPage(),
++		IsPublic:    assets.IsPublicPath,
++		AllowSidecar: func(r *http.Request) (*http.Request, bool) {
++			if p := eng.activeProxy.Load(); p != nil {
++				return p.ValidateSidecarCapability(r)
++			}
++			return nil, false
++		},
++		SSOVerifier: eng.verifySSO,
++	})
++
++	if st, lerr := coordclient.LoadAccountState(cfg.Path("account.dpapi")); lerr == nil && st != nil {
++		eng.account = st
++		eng.tunnelState = "connecting"
++	} else if lerr != nil {
++		eng.lastError = "读取已保存账号凭据失败，请重新登录"
++	}
++
++	return eng, nil
++}
++
++func (e *pcEngine) SetTray(t *systray.Tray) {
++	e.mu.Lock()
++	e.tray = t
++	e.mu.Unlock()
++	e.refreshTray()
++}
++
++func (e *pcEngine) SetOpenPanel(fn func()) {
++	e.mu.Lock()
++	e.openPanelFn = fn
++	e.mu.Unlock()
++}
++
++func (e *pcEngine) IsLoggedIn() bool {
++	e.mu.RLock()
++	defer e.mu.RUnlock()
++	return e.account != nil
++}
++
++func (e *pcEngine) verifySSO(ticket string, peekOnly bool) bool {
++	e.mu.RLock()
++	st := e.account
++	paused := e.paused
++	e.mu.RUnlock()
++	if st == nil || paused {
++		return false
++	}
++	return coordclient.VerifySSOTicket(ticket, st.E2EKeyHex, st.Username, st.DeviceID, e.replay, peekOnly)
++}
++
++func (e *pcEngine) TrayState() systray.State {
++	e.mu.RLock()
++	st := e.account
++	paused := e.paused
++	tState := e.tunnelState
++	e.mu.RUnlock()
++
++	user := ""
++	if st != nil {
++		user = st.Username
++	}
++	return systray.State{
++		LoggedIn:  st != nil,
++		Username:  user,
++		Paused:    paused,
++		Connected: tState == "connected",
++		AutoStart: systray.IsAutoStartEnabled(),
++	}
++}
++
++func (e *pcEngine) refreshTray() {
++	e.mu.RLock()
++	t := e.tray
++	e.mu.RUnlock()
++	if t != nil {
++		t.SetState(e.TrayState())
++	}
++}
++
++func (e *pcEngine) setLastError(msg string) {
++	e.mu.Lock()
++	e.lastError = msg
++	e.mu.Unlock()
++}
++
++func (e *pcEngine) Start() error {
++	e.syncRemoteControlSetting()
++
++	e.wg.Add(4)
++	go func() { defer e.wg.Done(); e.runSessionFlusher() }()
++	go func() { defer e.wg.Done(); e.uploader.RunCleaner(e.ctx, time.Hour) }()
++	go func() { defer e.wg.Done(); e.runTunnelSupervisor() }()
++	go func() { defer e.wg.Done(); e.runLSSupervisor() }()
++
++	if e.IsLoggedIn() {
++		e.signalTunnelSync()
++	}
++	return nil
++}
++
++func (e *pcEngine) Shutdown() {
++	e.cancel()
++	e.teardownTunnel()
++	e.wg.Wait()
++	_ = e.sessions.Flush()
++}
++
++func (e *pcEngine) NotifyWake() {
++	e.mu.RLock()
++	tun := e.tunnel
++	e.mu.RUnlock()
++	if tun != nil {
++		tun.Rebind()
++	}
++	select {
++	case e.wakeCh <- struct{}{}:
++	default:
++	}
++}
++
++func (e *pcEngine) signalTunnelSync() {
++	select {
++	case e.tunnelSyncCh <- struct{}{}:
++	default:
++	}
++}
++
++func (e *pcEngine) signalLSReload() {
++	select {
++	case e.lsReloadCh <- struct{}{}:
++	default:
++	}
++}
++
++func (e *pcEngine) StatusSnapshot() ui.PCStatusSnapshot {
++	e.mu.RLock()
++	st := e.account
++	tState := e.tunnelState
++	lState := e.lsState
++	lPort := e.lsPort
++	paused := e.paused
++	lastErr := e.lastError
++	devs := append([]coordclient.DeviceInfo(nil), e.devices...)
++	e.mu.RUnlock()
++
++	snap := ui.PCStatusSnapshot{
++		LoggedIn:      st != nil,
++		ServerAddr:    e.cfg.CoordServer,
++		TunnelState:   tState,
++		LSState:       lState,
++		LSPort:        lPort,
++		Paused:        paused,
++		AutoStart:     systray.IsAutoStartEnabled(),
++		WorkspaceRoot: e.cfg.EffectiveWorkspaceRoot(),
++		LastError:     lastErr,
++	}
++	if hn, err := os.Hostname(); err == nil {
++		snap.DeviceName = hn
++	}
++	if st != nil {
++		snap.ServerAddr = st.ServerAddr
++		snap.Username = st.Username
++		snap.DeviceID = st.DeviceID
++		snap.DeviceName = st.DeviceName
++		snap.AssignedIP = st.AssignedIP
++		for _, d := range devs {
++			snap.Devices = append(snap.Devices, ui.PCDevice{
++				ID:         d.ID,
++				DeviceType: d.DeviceType,
++				DeviceName: d.DeviceName,
++				AssignedIP: d.AssignedIP,
++				Online:     d.Online,
++				IsSelf:     d.ID == st.DeviceID,
++			})
++		}
++	}
++
++	report := e.tracker.Results()
++	rows, warnMsg := ui.PatchRowsFromReport(report)
++	snap.Patches = rows
++	snap.PatchWarning = warnMsg
++	return snap
++}
++
++func (e *pcEngine) Login(req ui.PCLoginRequest) (ui.PCStatusSnapshot, error) {
++	serverAddr := strings.TrimSpace(req.ServerAddr)
++	if serverAddr == "" {
++		serverAddr = strings.TrimSpace(e.cfg.CoordServer)
++	}
++	if serverAddr == "" {
++		return e.StatusSnapshot(), errors.New("请填写中继服务器地址")
++	}
++
++	e.mu.RLock()
++	existingID := ""
++	rootCA := ""
++	pinned := ""
++	if e.account != nil && e.account.ServerAddr == serverAddr {
++		existingID = e.account.DeviceID
++		rootCA = e.account.RootCAPEM
++		pinned = e.account.PinnedSPKI
++	}
++	e.mu.RUnlock()
++
++	st, err := coordclient.EnrollPC(serverAddr, req.Username, req.Password, "", existingID, rootCA, pinned)
++	if err != nil {
++		return e.StatusSnapshot(), err
++	}
++	if err := coordclient.SaveAccountState(e.cfg.Path("account.dpapi"), st); err != nil {
++		return e.StatusSnapshot(), fmt.Errorf("保存加密凭据失败: %w", err)
++	}
++	if req.AutoStart != nil {
++		_ = systray.SetAutoStartEnabled(*req.AutoStart)
++	}
++
++	e.cfg.CoordServer = st.ServerAddr
++	_ = e.cfg.Save()
++
++	e.teardownTunnel()
++	e.mu.Lock()
++	e.account = st
++	e.paused = false
++	e.tunnelState = "connecting"
++	e.lastError = ""
++	e.devices = nil
++	e.mu.Unlock()
++
++	e.refreshTray()
++	e.signalTunnelSync()
++	e.signalLSReload()
++	return e.StatusSnapshot(), nil
++}
++
++func (e *pcEngine) Logout() (ui.PCStatusSnapshot, error) {
++	e.mu.RLock()
++	st := e.account
++	e.mu.RUnlock()
++
++	if st != nil {
++		_ = coordclient.LogoutPC(st)
++	}
++	_ = coordclient.ClearAccountState(e.cfg.Path("account.dpapi"))
++	_, _ = e.sessions.RevokeAll()
++
++	e.teardownTunnel()
++	e.mu.Lock()
++	e.account = nil
++	e.paused = false
++	e.tunnelState = "stopped"
++	e.lastError = ""
++	e.devices = nil
++	e.mu.Unlock()
++
++	e.refreshTray()
++	e.signalTunnelSync()
++	return e.StatusSnapshot(), nil
++}
++
++func (e *pcEngine) SetPaused(paused bool) (ui.PCStatusSnapshot, error) {
++	e.mu.Lock()
++	e.paused = paused
++	if paused {
++		e.tunnelState = "paused"
++		e.lsState = "paused"
++	} else if e.account != nil {
++		e.tunnelState = "connecting"
++		e.lsState = "waiting"
++	}
++	e.mu.Unlock()
++
++	if paused {
++		e.teardownTunnel()
++	} else {
++		e.signalTunnelSync()
++		e.signalLSReload()
++	}
++	e.refreshTray()
++	return e.StatusSnapshot(), nil
++}
++
++func (e *pcEngine) TogglePause() (ui.PCStatusSnapshot, error) {
++	e.mu.RLock()
++	p := e.paused
++	e.mu.RUnlock()
++	return e.SetPaused(!p)
++}
++
++func (e *pcEngine) SetAutoStart(enabled bool) (ui.PCStatusSnapshot, error) {
++	if err := systray.SetAutoStartEnabled(enabled); err != nil {
++		return e.StatusSnapshot(), err
++	}
++	e.refreshTray()
++	return e.StatusSnapshot(), nil
++}
++
++func (e *pcEngine) ToggleAutoStart() (ui.PCStatusSnapshot, error) {
++	return e.SetAutoStart(!systray.IsAutoStartEnabled())
++}
++
++func (e *pcEngine) SetWorkspace(rawPath string) (ui.PCStatusSnapshot, error) {
++	norm := config.NormalizeWorkspacePath(rawPath)
++	if norm == "" {
++		return e.StatusSnapshot(), errors.New("工作区路径不能为空")
++	}
++	e.cfg.WorkspaceRoot = norm
++	if err := e.cfg.Save(); err != nil {
++		return e.StatusSnapshot(), err
++	}
++	e.uploader.SetWorkspaceRoot(e.cfg.EffectiveWorkspaceRoot())
++	e.signalLSReload()
++	return e.StatusSnapshot(), nil
++}
++
++func (e *pcEngine) RevokeDevice(deviceID string) (ui.PCStatusSnapshot, error) {
++	e.mu.RLock()
++	st := e.account
++	client := e.tunnelClient
++	e.mu.RUnlock()
++
++	if st == nil || client == nil {
++		return e.StatusSnapshot(), errors.New("隧道未就绪，请稍后再试")
++	}
++	if err := coordclient.RevokeAccountDevice(client, st.TargetURL, st.DeviceToken, deviceID); err != nil {
++		return e.StatusSnapshot(), err
++	}
++	if devs, err := coordclient.ListAccountDevices(client, st.TargetURL, st.DeviceToken); err == nil {
++		e.mu.Lock()
++		e.devices = devs
++		e.mu.Unlock()
++	}
++	return e.StatusSnapshot(), nil
++}
++
++func (e *pcEngine) runSessionFlusher() {
++	ticker := time.NewTicker(time.Minute)
++	defer ticker.Stop()
++	for {
++		select {
++		case <-e.ctx.Done():
++			return
++		case <-ticker.C:
++			_ = e.sessions.Flush()
++		}
++	}
++}
++
++func (e *pcEngine) startTunnelFromState(st *coordclient.AccountState) error {
++	tun, err := wgtunnel.Start(wgtunnel.Config{
++		Endpoint:         st.WGEndpoint,
++		ClientPrivateKey: st.WGPrivateKey,
++		ServerPublicKey:  st.ServerPublicKey,
++		ClientAddress:    st.AssignedIP,
++		AllowedIP:        st.AllowedIP,
++		MTU:              st.MTU,
++	})
++	if err != nil {
++		return err
++	}
++
++	ln, err := tun.ListenTCP(e.cfg.Port)
++	if err != nil {
++		_ = tun.Close()
++		return err
++	}
++
++	client, err := tun.HTTPClient(st.RootCAPEM, st.PinnedSPKI, 10*time.Second)
++	if err != nil {
++		_ = ln.Close()
++		_ = tun.Close()
++		return err
++	}
++
++	srv := &http.Server{
++		Handler: e.authenticator.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++			if h := e.activeMux.Load(); h != nil && *h != nil {
++				(*h).ServeHTTP(w, r)
++				return
++			}
++			w.Header().Set("Cache-Control", "no-store")
++			w.Header().Set("Retry-After", "2")
++			http.Error(w, "Antigravity language server is starting, please retry shortly.", http.StatusServiceUnavailable)
++		})),
++		ReadHeaderTimeout: 15 * time.Second,
++	}
++
++	e.mu.Lock()
++	e.tunnel = tun
++	e.tunnelLn = ln
++	e.tunnelSrv = srv
++	e.tunnelClient = client
++	e.tunnelState = "connecting"
++	e.mu.Unlock()
++
++	go func() {
++		_ = srv.Serve(ln)
++	}()
++	return nil
++}
++
++func (e *pcEngine) teardownTunnel() {
++	e.mu.Lock()
++	srv := e.tunnelSrv
++	ln := e.tunnelLn
++	tun := e.tunnel
++	e.tunnelSrv = nil
++	e.tunnelLn = nil
++	e.tunnel = nil
++	e.tunnelClient = nil
++	e.mu.Unlock()
++
++	if srv != nil {
++		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
++		_ = srv.Shutdown(ctx)
++		cancel()
++	}
++	if ln != nil {
++		_ = ln.Close()
++	}
++	if tun != nil {
++		_ = tun.Close()
++	}
++}
++
++func (e *pcEngine) runTunnelSupervisor() {
++	heartbeatTicker := time.NewTicker(25 * time.Second)
++	defer heartbeatTicker.Stop()
++
++	failCount := 0
++	for {
++		e.mu.RLock()
++		st := e.account
++		paused := e.paused
++		tun := e.tunnel
++		client := e.tunnelClient
++		lsReady := e.lsState == "connected"
++		e.mu.RUnlock()
++
++		if st != nil && !paused {
++			if tun == nil {
++				if err := e.startTunnelFromState(st); err != nil {
++					e.mu.Lock()
++					e.tunnelState = "error"
++					e.lastError = "隧道启动失败: " + err.Error()
++					e.mu.Unlock()
++					e.refreshTray()
++				} else {
++					e.mu.RLock()
++					tun = e.tunnel
++					client = e.tunnelClient
++					e.mu.RUnlock()
++					failCount = 0
++				}
++			}
++
++			if tun != nil && client != nil {
++				if err := coordclient.SendHeartbeat(client, st.TargetURL, st.DeviceToken, st.DeviceName, lsReady); err != nil {
++					failCount++
++					var herr *coordclient.CoordHTTPError
++					if errors.As(err, &herr) && herr.StatusCode == http.StatusUnauthorized {
++						if e.handleUnauthorizedToken(st) {
++							continue
++						}
++					}
++					if failCount >= 2 {
++						e.mu.Lock()
++						e.tunnelState = "error"
++						e.mu.Unlock()
++						e.refreshTray()
++						tun.Rebind()
++						if refreshed, rerr := coordclient.RefreshPC(st); rerr == nil {
++							endpointChanged := refreshed.WGEndpoint != st.WGEndpoint ||
++								refreshed.ServerPublicKey != st.ServerPublicKey ||
++								refreshed.AssignedIP != st.AssignedIP
++							_ = coordclient.SaveAccountState(e.cfg.Path("account.dpapi"), refreshed)
++							e.mu.Lock()
++							e.account = refreshed
++							e.mu.Unlock()
++							if endpointChanged {
++								e.teardownTunnel()
++							}
++						} else if errors.As(rerr, &herr) && herr.StatusCode == http.StatusUnauthorized {
++							_ = e.handleUnauthorizedToken(st)
++							continue
++						}
++					}
++				} else {
++					failCount = 0
++					e.mu.Lock()
++					e.tunnelState = "connected"
++					e.lastError = ""
++					e.mu.Unlock()
++					e.refreshTray()
++
++					if devs, derr := coordclient.ListAccountDevices(client, st.TargetURL, st.DeviceToken); derr == nil {
++						e.mu.Lock()
++						e.devices = devs
++						e.mu.Unlock()
++					}
++				}
++			}
++		}
++
++		select {
++		case <-e.ctx.Done():
++			return
++		case <-e.tunnelSyncCh:
++		case <-e.wakeCh:
++		case <-heartbeatTicker.C:
++		}
++	}
++}
++
++func (e *pcEngine) handleUnauthorizedToken(st *coordclient.AccountState) bool {
++	if _, err := coordclient.RefreshPC(st); err == nil {
++		return false
++	} else {
++		var herr *coordclient.CoordHTTPError
++		if !errors.As(err, &herr) || herr.StatusCode != http.StatusUnauthorized {
++			return false
++		}
++	}
++
++	_ = coordclient.ClearAccountState(e.cfg.Path("account.dpapi"))
++	_, _ = e.sessions.RevokeAll()
++	e.teardownTunnel()
++
++	e.mu.Lock()
++	e.account = nil
++	e.tunnelState = "stopped"
++	e.devices = nil
++	e.lastError = "此电脑设备授权已被移除，请重新登录账号"
++	openFn := e.openPanelFn
++	e.mu.Unlock()
++
++	e.refreshTray()
++	if openFn != nil {
++		go openFn()
++	}
++	return true
++}
++
++func (e *pcEngine) runLSSupervisor() {
++	launchedOnce := false
++	for {
++		if e.ctx.Err() != nil {
++			return
++		}
++		e.mu.RLock()
++		paused := e.paused
++		loggedIn := e.account != nil
++		e.mu.RUnlock()
++
++		if !loggedIn || paused {
++			e.activeMux.Store(nil)
++			e.activeProxy.Store(nil)
++			select {
++			case <-e.ctx.Done():
++				return
++			case <-e.tunnelSyncCh:
++			case <-e.lsReloadCh:
++			case <-time.After(2 * time.Second):
++			}
++			continue
++		}
++
++		inst, err := lsproc.Find()
++		if err != nil {
++			e.mu.Lock()
++			e.lsState = "waiting"
++			e.lsPort = 0
++			e.mu.Unlock()
++
++			if !launchedOnce && os.Getenv("AGY_NO_LAUNCH_DESKTOP") != "1" {
++				launchedOnce = true
++				_ = lsproc.LaunchDesktopApp()
++				if waited, werr := lsproc.WaitForMatching(e.ctx, 45*time.Second, lsproc.Filter{}, nil); werr == nil {
++					inst = waited
++				}
++			}
++		}
++		if inst == nil {
++			select {
++			case <-e.ctx.Done():
++				return
++			case <-e.lsReloadCh:
++			case <-time.After(5 * time.Second):
++			}
++			continue
++		}
++
++		e.serveLanguageServer(inst)
++	}
++}
++
++func (e *pcEngine) serveLanguageServer(instance *lsproc.Instance) {
++	lsCtx, lsCancel := context.WithCancel(e.ctx)
++	defer lsCancel()
++
++	trusted, err := e.cfg.TrustedProxyNets()
++	if err != nil {
++		return
++	}
++
++	effectiveWS := e.cfg.EffectiveWorkspaceRoot()
++	patchOpts := patches.Options{
++		MobileUX:      e.cfg.MobileUX,
++		WorkspaceRoot: e.cfg.PatchWorkspaceRoot(),
++		Disabled:      e.cfg.DisabledPatchSet(),
++		Debug:         e.cfg.Debug,
++	}
++	patchOpts.CacheKey = patches.CacheKey(version, patchOpts)
++
++	forbiddenPorts := []int{e.cfg.Port, e.localPort}
++	lsPortsTTL, treeMissRefresh := 2*time.Second, time.Second
++	if runtime.GOOS != "linux" {
++		lsPortsTTL, treeMissRefresh = 5*time.Second, 5*time.Second
++	}
++	treeEndpoints := lsproc.NewTreeEndpointCache(instance.PID, lsPortsTTL, treeMissRefresh)
++
++	staticReserved := map[int]struct{}{
++		e.cfg.Port:    {},
++		e.localPort:   {},
++		instance.Port: {},
++	}
++	startupPortsKnown := instance.PID <= 0
++	if instance.PID > 0 {
++		if pts, lerr := lsproc.ListeningPorts(instance.PID); lerr == nil {
++			startupPortsKnown = true
++			for _, pt := range pts {
++				if pt > 0 && pt <= 65535 {
++					staticReserved[pt] = struct{}{}
++				}
++			}
++		}
++	}
++
++	p, err := proxy.New(proxy.Options{
++		TargetPort:      instance.Port,
++		TargetCSRFToken: instance.CSRFToken,
++		ForbiddenPorts:  forbiddenPorts,
++		PublicURL:       e.cfg.PublicURL,
++		TrustedProxies:  trusted,
++		DisableWSRelay:  e.cfg.DisableWSRelay,
++		ValidateSession: e.sessions.Validate,
++		ResolveSidecarHost: func(ctx context.Context, port int, urlHost string) (string, bool) {
++			mask, ok := treeEndpoints.Lookup(ctx, port)
++			if !ok {
++				return "", false
++			}
++			return mask.ResolveDialHost(urlHost)
++		},
++		Patch: patchOpts,
++		OnReport: func(target patches.Target, report patches.Report) {
++			e.tracker.Record(target, report)
++		},
++	})
++	if err != nil {
++		return
++	}
++	defer p.Close()
++
++	go func() {
++		_ = p.PrewarmContext(lsCtx)
++	}()
++
++	publicMux := http.NewServeMux()
++	for _, path := range assets.Paths() {
++		publicMux.Handle(path, assets.Handler())
++	}
++
++	e.uploader.SetWorkspaceRoot(effectiveWS).WithSameOrigin(trusted, e.cfg.PublicURL)
++	e.uploader.Register(publicMux)
++
++	rulesMgr := rules.New(rules.Options{
++		WorkspaceRoot: e.cfg.WorkspaceRoot,
++	}).WithSameOrigin(trusted, e.cfg.PublicURL)
++	rulesMgr.Register(publicMux)
++
++	ports := &pcLoopbackPolicy{
++		static:             staticReserved,
++		staticHasStartupLS: startupPortsKnown,
++		tree:               treeEndpoints,
++		lsOwn:              lsproc.NewProcessPortCache(instance.PID, lsPortsTTL),
++		sidecarPort:        p.IsSidecarReservedPort,
++	}
++	lbHandler := loopback.New(loopback.Options{
++		Trusted:            trusted,
++		PublicURL:          e.cfg.PublicURL,
++		IsReservedPort:     ports.reserved,
++		ResolveFetchTarget: ports.fetchTarget,
++		ResolveOAuthTarget: ports.oauthTarget,
++	})
++	defer lbHandler.Close()
++	lbHandler.Register(publicMux)
++
++	coordinator := signin.New(instance, "")
++	ui.NewSignIn(coordinator).WithSameOrigin(trusted, e.cfg.PublicURL).Register(publicMux)
++
++	var rootHandler http.Handler = p.Handler()
++	if coordinator != nil && coordinator.Available() {
++		rootHandler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++			isOnboarding := r.URL.Path == "/onboarding" || r.URL.Path == "/onboarding/"
++			if r.Method == http.MethodGet && (r.URL.Path == "/" || isOnboarding) {
++				ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
++				defer cancel()
++				needs := false
++				if isOnboarding {
++					needs = coordinator.NeedsSignInFresh(ctx)
++				} else {
++					needs = coordinator.NeedsSignIn(ctx)
++				}
++				if needs {
++					http.Redirect(w, r, ui.SignInPath, http.StatusFound)
++					return
++				}
++			}
++			p.Handler().ServeHTTP(w, r)
++		})
++	}
++	publicMux.Handle("/", rootHandler)
++
++	var handlerVal http.Handler = publicMux
++	e.activeProxy.Store(p)
++	e.activeMux.Store(&handlerVal)
++	defer func() {
++		e.activeMux.Store(nil)
++		e.activeProxy.Store(nil)
++	}()
++
++	e.mu.Lock()
++	e.lsState = "connected"
++	e.lsPort = instance.Port
++	e.mu.Unlock()
++	e.signalTunnelSync()
++	defer func() {
++		e.mu.Lock()
++		if e.paused {
++			e.lsState = "paused"
++		} else {
++			e.lsState = "waiting"
++		}
++		e.lsPort = 0
++		e.mu.Unlock()
++		e.signalTunnelSync()
++	}()
++
++	var watchDone <-chan struct{}
++	if instance.PID > 0 {
++		watchDone = lsproc.WatchPID(lsCtx, instance.PID, 2*time.Second)
++	}
++
++	select {
++	case <-e.ctx.Done():
++	case <-e.lsReloadCh:
++	case <-watchDone:
++	}
++}
++
++func (e *pcEngine) syncRemoteControlSetting() {
++	if os.Getenv("AGY_SKIP_GEMINI_CONFIG_SYNC") == "1" {
++		return
++	}
++	if e.cfg != nil && e.cfg.DisableOfficialRC {
++		_, _ = lsproc.DisableRemoteControl(config.GeminiDir())
++	}
++}
++
++type pcLoopbackPolicy struct {
++	static             map[int]struct{}
++	staticHasStartupLS bool
++	tree               interface {
++		Lookup(ctx context.Context, port int) (lsproc.LoopbackListenMask, bool)
++	}
++	lsOwn interface {
++		Holds(ctx context.Context, port int) bool
++	}
++	sidecarPort func(ctx context.Context, port int) bool
++}
++
++func (lp *pcLoopbackPolicy) reserved(ctx context.Context, port int) bool {
++	if _, ok := lp.static[port]; ok {
++		return true
++	}
++	if _, inTree := lp.tree.Lookup(ctx, port); !inTree {
++		return false
++	}
++	return lp.lsOwn.Holds(ctx, port) || lp.sidecarPort(ctx, port)
++}
++
++func (lp *pcLoopbackPolicy) fetchTarget(ctx context.Context, port int) (string, bool) {
++	mask, ok := lp.tree.Lookup(ctx, port)
++	if !ok {
++		return "", false
++	}
++	return mask.ResolveDialHost("localhost")
++}
++
++func (lp *pcLoopbackPolicy) oauthTarget(ctx context.Context, port int, urlHost string) (string, bool) {
++	if _, ok := lp.static[port]; ok {
++		return "", false
++	}
++	mask, ok := lp.tree.Lookup(ctx, port)
++	if !ok || lp.sidecarPort(ctx, port) {
++		return "", false
++	}
++	if !lp.staticHasStartupLS && lp.lsOwn.Holds(ctx, port) {
++		return "", false
++	}
++	return mask.ResolveDialHost(urlHost)
++}
+diff --git a/cmd/agy-pc/main.go b/cmd/agy-pc/main.go
+new file mode 100644
+index 0000000..a725ddd
+--- /dev/null
++++ b/cmd/agy-pc/main.go
+@@ -0,0 +1,152 @@
++package main
++
++import (
++	"context"
++	"fmt"
++	"net"
++	"net/http"
++	"os"
++	"os/exec"
++	"os/signal"
++	"runtime"
++	"strings"
++	"syscall"
++	"time"
++
++	"github.com/AFSlayer/antigravity-server/internal/assets"
++	"github.com/AFSlayer/antigravity-server/internal/config"
++	"github.com/AFSlayer/antigravity-server/internal/lsproc"
++	"github.com/AFSlayer/antigravity-server/internal/systray"
++	"github.com/AFSlayer/antigravity-server/internal/ui"
++)
++
++var version = "3.0.0"
++
++func main() {
++	if lsproc.RunBrowserShimIfInvoked() {
++		return
++	}
++
++	cfg, err := config.Load()
++	if err != nil {
++		os.Exit(1)
++	}
++	if cfg.Port <= 0 {
++		cfg.Port = config.DefaultPort
++	}
++	cfg.PublicURL = "https://10.8.0.1"
++	cfg.TrustedProxies = []string{"10.8.0.1/32"}
++	cfg.TrustedProxiesExplicit = true
++	if err := cfg.EnsureDir(); err != nil {
++		os.Exit(1)
++	}
++
++	controlURLPath := cfg.Path("control-url.txt")
++	releaseSingleton, alreadyRunning, existingURL := systray.AcquireSingleton(controlURLPath)
++	if alreadyRunning {
++		if existingURL != "" {
++			openBrowser(existingURL)
++		}
++		return
++	}
++	defer releaseSingleton()
++
++	ln, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		os.Exit(1)
++	}
++	localPort := ln.Addr().(*net.TCPAddr).Port
++	controlURL := fmt.Sprintf("http://127.0.0.1:%d/", localPort)
++	_ = os.WriteFile(controlURLPath, []byte(controlURL+"\n"), 0o600)
++	defer func() { _ = os.Remove(controlURLPath) }()
++
++	engine, err := newPCEngine(cfg, localPort)
++	if err != nil {
++		os.Exit(1)
++	}
++
++	quitCh := make(chan struct{}, 1)
++	requestQuit := func() {
++		select {
++		case quitCh <- struct{}{}:
++		default:
++		}
++	}
++
++	panel := ui.NewPCPanel(ui.PCPanelOptions{
++		Version:      version,
++		LocalPort:    localPort,
++		Status:       engine.StatusSnapshot,
++		Login:        engine.Login,
++		Logout:       engine.Logout,
++		SetPaused:    engine.SetPaused,
++		SetAutoStart: engine.SetAutoStart,
++		SetWorkspace: engine.SetWorkspace,
++		RevokeDevice: engine.RevokeDevice,
++		Shutdown:     requestQuit,
++	})
++
++	localSrv := &http.Server{
++		Handler:           panel.Handler(),
++		ReadHeaderTimeout: 15 * time.Second,
++	}
++	go func() {
++		_ = localSrv.Serve(ln)
++	}()
++
++	tray := systray.Start(assets.IconPNG(), engine.TrayState(), systray.Callbacks{
++		OnOpenPanel: func() {
++			openBrowser(controlURL)
++		},
++		OnTogglePause: func() {
++			_, _ = engine.TogglePause()
++		},
++		OnToggleAutoStart: func() {
++			_, _ = engine.ToggleAutoStart()
++		},
++		OnWakeFromSleep: func() {
++			engine.NotifyWake()
++		},
++		OnQuit: requestQuit,
++	})
++	engine.SetTray(tray)
++	engine.SetOpenPanel(func() { openBrowser(controlURL) })
++
++	if err := engine.Start(); err != nil {
++		engine.setLastError(err.Error())
++	}
++
++	if !engine.IsLoggedIn() {
++		openBrowser(controlURL)
++	}
++
++	sigCtx, stopSig := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
++	defer stopSig()
++
++	select {
++	case <-sigCtx.Done():
++	case <-quitCh:
++	}
++
++	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
++	defer cancel()
++	_ = localSrv.Shutdown(ctx)
++	engine.Shutdown()
++	tray.Close()
++}
++
++func openBrowser(rawURL string) {
++	if !strings.HasPrefix(rawURL, "http://127.0.0.1:") {
++		return
++	}
++	var cmd *exec.Cmd
++	switch runtime.GOOS {
++	case "darwin":
++		cmd = exec.Command("open", rawURL)
++	case "windows":
++		cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", rawURL)
++	default:
++		cmd = exec.Command("xdg-open", rawURL)
++	}
++	_ = cmd.Start()
++}
+diff --git a/cmd/agy-server/doctor.go b/cmd/agy-server/doctor.go
+index 6c68952..8e9e4bf 100644
+--- a/cmd/agy-server/doctor.go
++++ b/cmd/agy-server/doctor.go
+@@ -52,7 +52,7 @@ func doctor(args []string) error {
+ 	c := &checklist{}
+ 
+ 	c.checkDataDir(cfg)
+-	c.checkGeminiConfig()
++	c.checkGeminiConfig(cfg)
+ 	c.checkBinaries(cfg)
+ 	instance := c.checkRunning()
+ 	c.checkPatches(cfg, instance)
+@@ -90,7 +90,7 @@ func (c *checklist) checkDataDir(cfg *config.Config) {
+ 	}
+ }
+ 
+-func (c *checklist) checkGeminiConfig() {
++func (c *checklist) checkGeminiConfig(cfg *config.Config) {
+ 	path := filepath.Join(config.GeminiDir(), "config", "config.json")
+ 
+ 	data, err := os.ReadFile(path)
+@@ -110,6 +110,15 @@ func (c *checklist) checkGeminiConfig() {
+ 		return
+ 	}
+ 
++	if cfg != nil && cfg.DisableOfficialRC {
++		if !parsed.UserSettings.RemoteControlEnabled {
++			c.ok("Official Google remote control is disabled")
++		} else {
++			c.skip("Official Google remote control is currently enabled (agy-server will disable it on start)")
++		}
++		return
++	}
++
+ 	if parsed.UserSettings.RemoteControlEnabled {
+ 		c.ok("Remote control is enabled in Antigravity settings")
+ 	} else {
+diff --git a/cmd/agy-server/run.go b/cmd/agy-server/run.go
+index ba45646..0dd3e8d 100644
+--- a/cmd/agy-server/run.go
++++ b/cmd/agy-server/run.go
+@@ -159,6 +159,7 @@ type runner struct {
+ 	childCmd        *exec.Cmd
+ 	childDone       chan struct{}
+ 	reusedPID       int
++	isReload        bool
+ 	shuttingDown    atomic.Bool
+ 	reloadRequested atomic.Bool
+ }
+@@ -236,6 +237,7 @@ func run(mode runMode, cfg *config.Config) error {
+ 			localSrv:  localSrv,
+ 			authState: authState,
+ 			uploader:  sharedUploader,
++			isReload:  cycle > 0,
+ 		}
+ 		if cycle == 0 {
+ 			r.firstRun = firstRun
+@@ -498,6 +500,18 @@ func (r *runner) start(runCtx context.Context) error {
+ 				updater.RunAutoUpdater(lifecycleCtx, r.cfg, reloadLS, isIdle)
+ 			})
+ 		}
++	} else if r.mode == modeLocal && instance.PID > 0 {
++		watchDone := lsproc.WatchPID(lifecycleCtx, instance.PID, 2*time.Second)
++		if watchDone != nil {
++			go func(done <-chan struct{}) {
++				<-done
++				if !r.shuttingDown.Load() {
++					r.reloadRequested.Store(true)
++					r.shuttingDown.Store(true)
++					stopWithReason("Desktop language server exited; re-attaching…")
++				}
++			}(watchDone)
++		}
+ 	}
+ 
+ 	coordinator := signin.New(instance, r.shimURLFile)
+@@ -543,7 +557,7 @@ func (r *runner) start(runCtx context.Context) error {
+ 
+ 	r.printReady(publicPort, controlURL, r.announceGenerated, signedIn)
+ 
+-	if r.mode == modeLocal && controlURL != "" {
++	if r.mode == modeLocal && controlURL != "" && !r.cfg.NoOpenBrowser {
+ 		go openBrowser(controlURL)
+ 	}
+ 
+@@ -599,6 +613,22 @@ func listen(host string, port int) (net.Listener, error) {
+ }
+ 
+ func (r *runner) syncRemoteControlSetting() {
++	if os.Getenv("AGY_SKIP_GEMINI_CONFIG_SYNC") == "1" {
++		return
++	}
++	if r.cfg != nil && r.cfg.DisableOfficialRC {
++		changed, err := lsproc.DisableRemoteControl(config.GeminiDir())
++		switch {
++		case err == nil && changed:
++			step("Disabled official Google remote control in Antigravity settings")
++		case errors.Is(err, lsproc.ErrConfigMissing):
++			return
++		case err != nil:
++			warn("%v", err)
++		}
++		return
++	}
++
+ 	changed, err := lsproc.EnableRemoteControl(config.GeminiDir())
+ 
+ 	switch {
+@@ -624,6 +654,32 @@ func (r *runner) resolveLanguageServer(ctx context.Context) (*lsproc.Instance, e
+ 		return instance, nil
+ 	}
+ 
++	if r.isReload {
++		info("Waiting for Antigravity desktop language server to restart…")
++		if instance, err := lsproc.WaitForMatching(ctx, 15*time.Second, lsproc.Filter{}, nil); err == nil {
++			return instance, nil
++		}
++		if ctx.Err() != nil {
++			return nil, ctx.Err()
++		}
++	}
++
++	if os.Getenv("AGY_NO_LAUNCH_DESKTOP") == "1" {
++		info("Antigravity desktop language server is not running yet; waiting to attach…")
++		ticker := time.NewTicker(5 * time.Second)
++		defer ticker.Stop()
++		for {
++			select {
++			case <-ctx.Done():
++				return nil, ctx.Err()
++			case <-ticker.C:
++				if instance, err := lsproc.Find(); err == nil {
++					return instance, nil
++				}
++			}
++		}
++	}
++
+ 	info("Antigravity is not running yet, starting the app…")
+ 
+ 	if err := lsproc.LaunchDesktopApp(); err != nil {
+diff --git a/go.mod b/go.mod
+index 872ae01..c0693fa 100644
+--- a/go.mod
++++ b/go.mod
+@@ -5,4 +5,15 @@ go 1.24
+ require (
+ 	github.com/coder/websocket v1.8.15
+ 	github.com/skip2/go-qrcode v0.0.0-20200617195104-da1b6568686e
++	golang.org/x/crypto v0.37.0
++	golang.org/x/sys v0.32.0
++	golang.zx2c4.com/wireguard v0.0.0-20250521234502-f333402bd9cb
++	gvisor.dev/gvisor v0.0.0-20250503011706-39ed1f5ac29c
++)
++
++require (
++	github.com/google/btree v1.1.2 // indirect
++	golang.org/x/net v0.39.0 // indirect
++	golang.org/x/time v0.7.0 // indirect
++	golang.zx2c4.com/wintun v0.0.0-20230126152724-0fa3db229ce2 // indirect
+ )
+diff --git a/go.sum b/go.sum
+index afe07b2..2e9c88b 100644
+--- a/go.sum
++++ b/go.sum
+@@ -1,4 +1,20 @@
+ github.com/coder/websocket v1.8.15 h1:6B2JPeOGlpff2Uz6vOEH1Vzpi0iUz20A+lPVhPHtNUA=
+ github.com/coder/websocket v1.8.15/go.mod h1:NX3SzP+inril6yawo5CQXx8+fk145lPDC6pumgx0mVg=
++github.com/google/btree v1.1.2 h1:xf4v41cLI2Z6FxbKm+8Bu+m8ifhj15JuZ9sa0jZCMUU=
++github.com/google/btree v1.1.2/go.mod h1:qOPhT0dTNdNzV6Z/lhRX0YXUafgPLFUh+gZMl761Gm4=
+ github.com/skip2/go-qrcode v0.0.0-20200617195104-da1b6568686e h1:MRM5ITcdelLK2j1vwZ3Je0FKVCfqOLp5zO6trqMLYs0=
+ github.com/skip2/go-qrcode v0.0.0-20200617195104-da1b6568686e/go.mod h1:XV66xRDqSt+GTGFMVlhk3ULuV0y9ZmzeVGR4mloJI3M=
++golang.org/x/crypto v0.37.0 h1:kJNSjF/Xp7kU0iB2Z+9viTPMW4EqqsrywMXLJOOsXSE=
++golang.org/x/crypto v0.37.0/go.mod h1:vg+k43peMZ0pUMhYmVAWysMK35e6ioLh3wB8ZCAfbVc=
++golang.org/x/net v0.39.0 h1:ZCu7HMWDxpXpaiKdhzIfaltL9Lp31x/3fCP11bc6/fY=
++golang.org/x/net v0.39.0/go.mod h1:X7NRbYVEA+ewNkCNyJ513WmMdQ3BineSwVtN2zD/d+E=
++golang.org/x/sys v0.32.0 h1:s77OFDvIQeibCmezSnk/q6iAfkdiQaJi4VzroCFrN20=
++golang.org/x/sys v0.32.0/go.mod h1:BJP2sWEmIv4KK5OTEluFJCKSidICx8ciO85XgH3Ak8k=
++golang.org/x/time v0.7.0 h1:ntUhktv3OPE6TgYxXWv9vKvUSJyIFJlyohwbkEwPrKQ=
++golang.org/x/time v0.7.0/go.mod h1:3BpzKBy/shNhVucY/MWOyx10tF3SFh9QdLuxbVysPQM=
++golang.zx2c4.com/wintun v0.0.0-20230126152724-0fa3db229ce2 h1:B82qJJgjvYKsXS9jeunTOisW56dUokqW/FOteYJJ/yg=
++golang.zx2c4.com/wintun v0.0.0-20230126152724-0fa3db229ce2/go.mod h1:deeaetjYA+DHMHg+sMSMI58GrEteJUUzzw7en6TJQcI=
++golang.zx2c4.com/wireguard v0.0.0-20250521234502-f333402bd9cb h1:whnFRlWMcXI9d+ZbWg+4sHnLp52d5yiIPUxMBSt4X9A=
++golang.zx2c4.com/wireguard v0.0.0-20250521234502-f333402bd9cb/go.mod h1:rpwXGsirqLqN2L0JDJQlwOboGHmptD5ZD6T2VmcqhTw=
++gvisor.dev/gvisor v0.0.0-20250503011706-39ed1f5ac29c h1:m/r7OM+Y2Ty1sgBQ7Qb27VgIMBW8ZZhT4gLnUyDIhzI=
++gvisor.dev/gvisor v0.0.0-20250503011706-39ed1f5ac29c/go.mod h1:3r5CMtNQMKIvBlrmM9xWUNamjKBYPOWyXOjmg5Kts3g=
+diff --git a/internal/assets/assets.go b/internal/assets/assets.go
+index ff1c3f6..f5ab111 100644
+--- a/internal/assets/assets.go
++++ b/internal/assets/assets.go
+@@ -29,6 +29,7 @@ var routes = map[string]asset{
+ 	"/apple-touch-icon.png":              {"files/apple-touch-icon.png", "image/png"},
+ 	"/apple-touch-icon-precomposed.png":  {"files/apple-touch-icon.png", "image/png"},
+ 	"/assets/image/antigravity-logo.png": {"files/logo.png", "image/png"},
++	"/manifest.webmanifest":              {"files/manifest.webmanifest", "application/manifest+json"},
+ }
+ 
+ // IsPublicPath reports whether a path may be served without authentication. These
+@@ -47,6 +48,15 @@ func Paths() []string {
+ 	return out
+ }
+ 
++// IconPNG returns the embedded PNG application icon for desktop tray icons.
++func IconPNG() []byte {
++	data, err := files.ReadFile("files/apple-touch-icon.png")
++	if err != nil {
++		return nil
++	}
++	return data
++}
++
+ // Handler serves the embedded icons.
+ func Handler() http.Handler {
+ 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+diff --git a/internal/assets/assets_test.go b/internal/assets/assets_test.go
+new file mode 100644
+index 0000000..3313315
+--- /dev/null
++++ b/internal/assets/assets_test.go
+@@ -0,0 +1,33 @@
++package assets
++
++import (
++	"encoding/json"
++	"net/http"
++	"net/http/httptest"
++	"testing"
++)
++
++func TestManifestWebAppServedPublicly(t *testing.T) {
++	if !IsPublicPath("/manifest.webmanifest") {
++		t.Fatal("expected /manifest.webmanifest to be public")
++	}
++
++	req := httptest.NewRequest(http.MethodGet, "/manifest.webmanifest", nil)
++	rec := httptest.NewRecorder()
++	Handler().ServeHTTP(rec, req)
++
++	if rec.Code != http.StatusOK {
++		t.Fatalf("GET /manifest.webmanifest = %d, want 200", rec.Code)
++	}
++	if ct := rec.Header().Get("Content-Type"); ct != "application/manifest+json" {
++		t.Fatalf("Content-Type = %q, want application/manifest+json", ct)
++	}
++
++	var doc map[string]any
++	if err := json.Unmarshal(rec.Body.Bytes(), &doc); err != nil {
++		t.Fatalf("manifest is not valid JSON: %v", err)
++	}
++	if doc["display"] != "standalone" {
++		t.Fatalf("display = %v, want standalone", doc["display"])
++	}
++}
+diff --git a/internal/assets/files/manifest.webmanifest b/internal/assets/files/manifest.webmanifest
+new file mode 100644
+index 0000000..09ba406
+--- /dev/null
++++ b/internal/assets/files/manifest.webmanifest
+@@ -0,0 +1,21 @@
++{
++  "name": "Antigravity Remote",
++  "short_name": "Antigravity",
++  "start_url": "/",
++  "scope": "/",
++  "display": "standalone",
++  "background_color": "#111111",
++  "theme_color": "#111111",
++  "icons": [
++    {
++      "src": "/apple-touch-icon.png",
++      "sizes": "180x180",
++      "type": "image/png"
++    },
++    {
++      "src": "/assets/image/antigravity-logo.png",
++      "sizes": "512x512",
++      "type": "image/png"
++    }
++  ]
++}
+diff --git a/internal/auth/auth.go b/internal/auth/auth.go
+index 4c3461b..86cc3c5 100644
+--- a/internal/auth/auth.go
++++ b/internal/auth/auth.go
+@@ -27,6 +27,7 @@ import (
+ const (
+ 	CookieName    = "agy_session"
+ 	LoginPath     = "/__agy/login"
++	SSOPath       = "/__agy/sso"
+ 	LoginAPIPath  = "/__agy/api/login"
+ 	LogoutAPIPath = "/__agy/api/logout"
+ 
+@@ -62,6 +63,8 @@ type Options struct {
+ 	// session cookies and send Origin: null. It returns the request to serve,
+ 	// which may carry what it found so the handler need not look again.
+ 	AllowSidecar func(r *http.Request) (*http.Request, bool)
++	// SSOVerifier validates single-use v3 account SSO tickets when present.
++	SSOVerifier func(ticket string, peekOnly bool) bool
+ }
+ 
+ // Authenticator wraps a handler with password authentication.
+@@ -78,6 +81,9 @@ type Authenticator struct {
+ 	isPublic     func(string) bool
+ 	allowSidecar func(*http.Request) (*http.Request, bool)
+ 
++	ssoMu       sync.RWMutex
++	ssoVerifier func(ticket string, peekOnly bool) bool
++
+ 	mu     sync.Mutex
+ 	enroll map[string]time.Time
+ }
+@@ -96,10 +102,25 @@ func New(opts Options) *Authenticator {
+ 		login:        opts.LoginPage,
+ 		isPublic:     opts.IsPublic,
+ 		allowSidecar: opts.AllowSidecar,
++		ssoVerifier:  opts.SSOVerifier,
+ 		enroll:       map[string]time.Time{},
+ 	}
+ }
+ 
++// SetSSOVerifier updates the v3 account SSO ticket verifier dynamically.
++func (a *Authenticator) SetSSOVerifier(fn func(ticket string, peekOnly bool) bool) {
++	a.ssoMu.Lock()
++	a.ssoVerifier = fn
++	a.ssoMu.Unlock()
++}
++
++func (a *Authenticator) getSSOVerifier() func(ticket string, peekOnly bool) bool {
++	a.ssoMu.RLock()
++	fn := a.ssoVerifier
++	a.ssoMu.RUnlock()
++	return fn
++}
++
+ // Sessions exposes the session store for the control panel and CLI.
+ func (a *Authenticator) Sessions() *SessionStore { return a.sessions }
+ 
+@@ -219,6 +240,9 @@ func (a *Authenticator) Middleware(next http.Handler) http.Handler {
+ 		case path == LoginPath:
+ 			a.handleLoginPage(w, r)
+ 			return
++		case path == SSOPath:
++			a.handleSSO(w, r)
++			return
+ 		case path == LoginAPIPath:
+ 			a.handleLoginAPI(w, r)
+ 			return
+@@ -340,6 +364,45 @@ func (a *Authenticator) handleLoginPage(w http.ResponseWriter, r *http.Request)
+ 	a.login(w, r)
+ }
+ 
++func (a *Authenticator) handleSSO(w http.ResponseWriter, r *http.Request) {
++	if r.Method != http.MethodGet && r.Method != http.MethodHead {
++		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
++		return
++	}
++
++	ip := ClientIP(r, a.trusted)
++	if ok, retry := a.enrollPerIP.Allow(ip); !ok {
++		a.tooMany(w, retry)
++		return
++	}
++	if ok, retry := a.enrollGate.Allow(); !ok {
++		a.tooMany(w, retry)
++		return
++	}
++
++	ticket := strings.TrimSpace(r.URL.Query().Get("ticket"))
++	verifier := a.getSSOVerifier()
++	if ticket != "" && verifier != nil && verifier(ticket, r.Method == http.MethodHead) {
++		if r.Method == http.MethodHead {
++			setEnrollmentSecurityHeaders(w)
++			w.WriteHeader(http.StatusOK)
++			return
++		}
++		a.enrollPerIP.Reset(ip)
++		if err := a.startSession(w, r); err != nil {
++			http.Error(w, "could not start session", http.StatusInternalServerError)
++			return
++		}
++		w.Header().Set("Cache-Control", "no-store")
++		w.Header().Set("Referrer-Policy", "no-referrer")
++		http.Redirect(w, r, "/?useWebSocket=true", http.StatusFound)
++		return
++	}
++
++	a.enrollPerIP.Fail(ip)
++	http.Redirect(w, r, LoginPath, http.StatusFound)
++}
++
+ func (a *Authenticator) handleLoginAPI(w http.ResponseWriter, r *http.Request) {
+ 	if r.Method != http.MethodPost {
+ 		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"success": false, "error": "Method not allowed."})
+diff --git a/internal/auth/auth_test.go b/internal/auth/auth_test.go
+index 44ba904..befea13 100644
+--- a/internal/auth/auth_test.go
++++ b/internal/auth/auth_test.go
+@@ -790,3 +790,59 @@ func TestPublicURLHTTPSPreservesPlaintextLocalAndPrivateAccess(t *testing.T) {
+ 		})
+ 	}
+ }
++
++func TestSSOVerifierFlowAndReplayProtection(t *testing.T) {
++	a := testAuth(t, "correct-horse")
++	used := false
++	a.SetSSOVerifier(func(ticket string, peekOnly bool) bool {
++		if ticket != "valid-ticket" || used {
++			return false
++		}
++		if !peekOnly {
++			used = true
++		}
++		return true
++	})
++
++	h := a.Middleware(protected())
++
++	// HEAD peeks without consuming
++	headReq := httptest.NewRequest(http.MethodHead, SSOPath+"?ticket=valid-ticket", nil)
++	headRec := httptest.NewRecorder()
++	h.ServeHTTP(headRec, headReq)
++	if headRec.Code != http.StatusOK {
++		t.Fatalf("HEAD SSO = %d, want 200", headRec.Code)
++	}
++
++	// GET consumes, sets cookie, and redirects to /?useWebSocket=true
++	getReq := httptest.NewRequest(http.MethodGet, SSOPath+"?ticket=valid-ticket", nil)
++	getRec := httptest.NewRecorder()
++	h.ServeHTTP(getRec, getReq)
++	if getRec.Code != http.StatusFound {
++		t.Fatalf("GET SSO = %d, want 302", getRec.Code)
++	}
++	if loc := getRec.Header().Get("Location"); loc != "/?useWebSocket=true" {
++		t.Fatalf("Location = %q, want /?useWebSocket=true", loc)
++	}
++	cookies := getRec.Result().Cookies()
++	if len(cookies) == 0 || cookies[0].Name != CookieName {
++		t.Fatalf("expected %s cookie, got %+v", CookieName, cookies)
++	}
++
++	// Authenticated request with issued cookie reaches protected handler
++	protReq := httptest.NewRequest(http.MethodGet, "/", nil)
++	protReq.AddCookie(cookies[0])
++	protRec := httptest.NewRecorder()
++	h.ServeHTTP(protRec, protReq)
++	if protRec.Code != http.StatusOK || protRec.Body.String() != "secret" {
++		t.Fatalf("protected = %d %q, want 200 secret", protRec.Code, protRec.Body.String())
++	}
++
++	// Replaying ticket redirects to login
++	replayReq := httptest.NewRequest(http.MethodGet, SSOPath+"?ticket=valid-ticket", nil)
++	replayRec := httptest.NewRecorder()
++	h.ServeHTTP(replayRec, replayReq)
++	if replayRec.Code != http.StatusFound || replayRec.Header().Get("Location") != LoginPath {
++		t.Fatalf("replay = %d loc=%q, want 302 -> %s", replayRec.Code, replayRec.Header().Get("Location"), LoginPath)
++	}
++}
+diff --git a/internal/config/config.go b/internal/config/config.go
+index dd205fe..c0593a1 100644
+--- a/internal/config/config.go
++++ b/internal/config/config.go
+@@ -25,16 +25,19 @@ const (
+ // Config is the resolved configuration. It is persisted to config.json by the
+ // config command so a service can start with no arguments.
+ type Config struct {
+-	Port            int      `json:"port"`
+-	BindAddr        string   `json:"bind_addr"`
+-	PublicURL       string   `json:"public_url,omitempty"`
+-	WorkspaceRoot   string   `json:"workspace_root,omitempty"`
+-	SessionDays     int      `json:"session_days"`
+-	TrustedProxies  []string `json:"trusted_proxies,omitempty"`
+-	MobileUX        bool     `json:"mobile_ux"`
+-	DisabledPatches []string `json:"disabled_patches,omitempty"`
+-	LanguageServer  string   `json:"language_server,omitempty"`
+-	IDEVersion      string   `json:"ide_version,omitempty"`
++	Port              int      `json:"port"`
++	BindAddr          string   `json:"bind_addr"`
++	PublicURL         string   `json:"public_url,omitempty"`
++	WorkspaceRoot     string   `json:"workspace_root,omitempty"`
++	SessionDays       int      `json:"session_days"`
++	TrustedProxies    []string `json:"trusted_proxies,omitempty"`
++	MobileUX          bool     `json:"mobile_ux"`
++	DisableOfficialRC bool     `json:"disable_official_rc"`
++	NoOpenBrowser     bool     `json:"no_open_browser"`
++	DisabledPatches   []string `json:"disabled_patches,omitempty"`
++	LanguageServer    string   `json:"language_server,omitempty"`
++	IDEVersion        string   `json:"ide_version,omitempty"`
++	CoordServer       string   `json:"coord_server,omitempty"`
+ 
+ 	// Debug comes from AGY_DEBUG only, and is deliberately not persisted: it turns
+ 	// on the mobile geometry tracer, which is meant for one session at a time, and
+@@ -62,11 +65,13 @@ type Config struct {
+ // Default returns the configuration used when nothing has been set.
+ func Default() *Config {
+ 	return &Config{
+-		Port:        DefaultPort,
+-		BindAddr:    DefaultBindAddr,
+-		SessionDays: int(DefaultSessionTTL.Hours() / 24),
+-		MobileUX:    true,
+-		dir:         DefaultDir(),
++		Port:              DefaultPort,
++		BindAddr:          DefaultBindAddr,
++		SessionDays:       int(DefaultSessionTTL.Hours() / 24),
++		MobileUX:          true,
++		DisableOfficialRC: true,
++		NoOpenBrowser:     true,
++		dir:               DefaultDir(),
+ 	}
+ }
+ 
+@@ -322,6 +327,30 @@ func (c *Config) applyEnv() {
+ 			c.SessionDays = n
+ 		}
+ 	}
++	if v, ok := os.LookupEnv("AGY_DISABLE_OFFICIAL_RC"); ok {
++		if b, valid := parseEnvBool(v); valid {
++			c.DisableOfficialRC = b
++		}
++	}
++	if v, ok := os.LookupEnv("AGY_NO_OPEN_BROWSER"); ok {
++		if b, valid := parseEnvBool(v); valid {
++			c.NoOpenBrowser = b
++		}
++	}
++	if v := os.Getenv("AGY_COORD_SERVER"); v != "" {
++		c.CoordServer = strings.TrimSpace(v)
++	}
++}
++
++func parseEnvBool(raw string) (bool, bool) {
++	switch strings.ToLower(strings.TrimSpace(raw)) {
++	case "1", "true", "yes", "on":
++		return true, true
++	case "0", "false", "no", "off":
++		return false, true
++	default:
++		return false, false
++	}
+ }
+ 
+ func splitList(v string) []string {
+@@ -336,16 +365,19 @@ func splitList(v string) []string {
+ }
+ 
+ type persistedConfig struct {
+-	Port            int       `json:"port"`
+-	BindAddr        string    `json:"bind_addr"`
+-	PublicURL       string    `json:"public_url,omitempty"`
+-	WorkspaceRoot   string    `json:"workspace_root,omitempty"`
+-	SessionDays     int       `json:"session_days"`
+-	TrustedProxies  *[]string `json:"trusted_proxies,omitempty"`
+-	MobileUX        bool      `json:"mobile_ux"`
+-	DisabledPatches []string  `json:"disabled_patches,omitempty"`
+-	LanguageServer  string    `json:"language_server,omitempty"`
+-	IDEVersion      string    `json:"ide_version,omitempty"`
++	Port              int       `json:"port"`
++	BindAddr          string    `json:"bind_addr"`
++	PublicURL         string    `json:"public_url,omitempty"`
++	WorkspaceRoot     string    `json:"workspace_root,omitempty"`
++	SessionDays       int       `json:"session_days"`
++	TrustedProxies    *[]string `json:"trusted_proxies,omitempty"`
++	MobileUX          bool      `json:"mobile_ux"`
++	DisableOfficialRC bool      `json:"disable_official_rc"`
++	NoOpenBrowser     bool      `json:"no_open_browser"`
++	DisabledPatches   []string  `json:"disabled_patches,omitempty"`
++	LanguageServer    string    `json:"language_server,omitempty"`
++	IDEVersion        string    `json:"ide_version,omitempty"`
++	CoordServer       string    `json:"coord_server,omitempty"`
+ }
+ 
+ // Save writes config.json atomically with owner-only permissions.
+@@ -361,16 +393,19 @@ func (c *Config) Save() error {
+ 		tp = &copied
+ 	}
+ 	disk := persistedConfig{
+-		Port:            c.Port,
+-		BindAddr:        c.BindAddr,
+-		PublicURL:       c.PublicURL,
+-		WorkspaceRoot:   c.WorkspaceRoot,
+-		SessionDays:     c.SessionDays,
+-		TrustedProxies:  tp,
+-		MobileUX:        c.MobileUX,
+-		DisabledPatches: c.DisabledPatches,
+-		LanguageServer:  c.LanguageServer,
+-		IDEVersion:      c.IDEVersion,
++		Port:              c.Port,
++		BindAddr:          c.BindAddr,
++		PublicURL:         c.PublicURL,
++		WorkspaceRoot:     c.WorkspaceRoot,
++		SessionDays:       c.SessionDays,
++		TrustedProxies:    tp,
++		MobileUX:          c.MobileUX,
++		DisableOfficialRC: c.DisableOfficialRC,
++		NoOpenBrowser:     c.NoOpenBrowser,
++		DisabledPatches:   c.DisabledPatches,
++		LanguageServer:    c.LanguageServer,
++		IDEVersion:        c.IDEVersion,
++		CoordServer:       c.CoordServer,
+ 	}
+ 	data, err := json.MarshalIndent(disk, "", "  ")
+ 	c.runtimeMu.RUnlock()
+diff --git a/internal/config/config_test.go b/internal/config/config_test.go
+index 77faafb..493cd96 100644
+--- a/internal/config/config_test.go
++++ b/internal/config/config_test.go
+@@ -90,3 +90,45 @@ func TestNormalizeWorkspacePath(t *testing.T) {
+ 		t.Fatalf("NormalizeWorkspacePath(./rel-dir) = %q, want absolute path ending in rel-dir", rel)
+ 	}
+ }
++
++func TestCustomBooleanDefaultsAndOverrides(t *testing.T) {
++	dir := t.TempDir()
++	t.Setenv("AGY_HOME", dir)
++
++	// 1. Omitted fields in config.json default to true.
++	if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte(`{"port":8765,"bind_addr":"10.8.0.2"}`), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	cfgOmitted, err := Load()
++	if err != nil {
++		t.Fatal(err)
++	}
++	if !cfgOmitted.DisableOfficialRC || !cfgOmitted.NoOpenBrowser {
++		t.Fatalf("omitted keys should default to true, got DisableOfficialRC=%v NoOpenBrowser=%v", cfgOmitted.DisableOfficialRC, cfgOmitted.NoOpenBrowser)
++	}
++
++	// 2. Explicit false persists and loads back as false.
++	cfgOmitted.DisableOfficialRC = false
++	cfgOmitted.NoOpenBrowser = false
++	if err := cfgOmitted.Save(); err != nil {
++		t.Fatal(err)
++	}
++	cfgFalse, err := Load()
++	if err != nil {
++		t.Fatal(err)
++	}
++	if cfgFalse.DisableOfficialRC || cfgFalse.NoOpenBrowser {
++		t.Fatalf("explicit false did not round-trip, got DisableOfficialRC=%v NoOpenBrowser=%v", cfgFalse.DisableOfficialRC, cfgFalse.NoOpenBrowser)
++	}
++
++	// 3. Env overrides take precedence over disk values.
++	t.Setenv("AGY_DISABLE_OFFICIAL_RC", "true")
++	t.Setenv("AGY_NO_OPEN_BROWSER", "1")
++	cfgEnvTrue, err := Load()
++	if err != nil {
++		t.Fatal(err)
++	}
++	if !cfgEnvTrue.DisableOfficialRC || !cfgEnvTrue.NoOpenBrowser {
++		t.Fatalf("env true override failed, got DisableOfficialRC=%v NoOpenBrowser=%v", cfgEnvTrue.DisableOfficialRC, cfgEnvTrue.NoOpenBrowser)
++	}
++}
+diff --git a/internal/coordclient/client.go b/internal/coordclient/client.go
+new file mode 100644
+index 0000000..686bb1f
+--- /dev/null
++++ b/internal/coordclient/client.go
+@@ -0,0 +1,415 @@
++package coordclient
++
++import (
++	"bytes"
++	"crypto/x509"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"io"
++	"net"
++	"net/http"
++	"os"
++	"strings"
++	"time"
++
++	"github.com/AFSlayer/antigravity-server/internal/wgtunnel"
++)
++
++const defaultCoordPort = "51821"
++
++// AccountState holds the PC's enrolled WireGuard + account credentials.
++type AccountState struct {
++	ServerAddr      string `json:"serverAddr"`
++	Username        string `json:"username"`
++	DeviceID        string `json:"deviceId"`
++	DeviceToken     string `json:"deviceToken"`
++	DeviceName      string `json:"deviceName"`
++	WGPrivateKey    string `json:"wgPrivateKey"`
++	WGPublicKey     string `json:"wgPublicKey"`
++	WGEndpoint      string `json:"wgEndpoint"`
++	ServerPublicKey string `json:"serverPublicKey"`
++	AssignedIP      string `json:"assignedIP"`
++	AllowedIP       string `json:"allowedIP"`
++	TargetURL       string `json:"targetURL"`
++	MTU             int    `json:"mtu"`
++	E2EKeyHex       string `json:"e2eKey"`
++	RootCAPEM       string `json:"rootCAPEM"`
++	PinnedSPKI      string `json:"pinnedSPKI"`
++}
++
++// DeviceInfo mirrors agy-coord's /__coord/api/v1/devices entry.
++type DeviceInfo struct {
++	ID          string    `json:"id"`
++	Username    string    `json:"username"`
++	DeviceType  string    `json:"deviceType"`
++	DeviceName  string    `json:"deviceName"`
++	AssignedIP  string    `json:"assignedIP"`
++	Online      bool      `json:"online"`
++	LSReady     bool      `json:"lsReady,omitempty"`
++	LastSeenAt  time.Time `json:"lastSeenAt"`
++	CreatedAt   time.Time `json:"createdAt"`
++	WGPublicKey string    `json:"wgPublicKey"`
++}
++
++type enrollResponse struct {
++	DeviceID        string `json:"deviceId"`
++	DeviceToken     string `json:"deviceToken"`
++	Username        string `json:"username"`
++	AssignedIP      string `json:"assignedIP"`
++	WGEndpoint      string `json:"wgEndpoint"`
++	ServerPublicKey string `json:"serverPublicKey"`
++	AllowedIP       string `json:"allowedIP"`
++	TargetURL       string `json:"targetURL"`
++	MTU             int    `json:"mtu"`
++	RootCAPEM       string `json:"rootCAPEM"`
++}
++
++func NormalizeServerAddr(raw string) (serverAddr, serverHost string, err error) {
++	s := strings.TrimSpace(raw)
++	s = strings.TrimPrefix(s, "https://")
++	s = strings.TrimPrefix(s, "http://")
++	if idx := strings.IndexByte(s, '/'); idx >= 0 {
++		s = s[:idx]
++	}
++	if s == "" {
++		return "", "", errors.New("coord server address is required")
++	}
++	if h, p, err := net.SplitHostPort(s); err == nil {
++		if strings.TrimSpace(h) == "" || strings.TrimSpace(p) == "" {
++			return "", "", errors.New("invalid server address")
++		}
++		return net.JoinHostPort(strings.TrimSpace(h), strings.TrimSpace(p)), strings.TrimSpace(h), nil
++	}
++	host := strings.Trim(s, "[]")
++	return net.JoinHostPort(host, defaultCoordPort), host, nil
++}
++
++// EnrollPC authenticates against agy-coord and registers this Windows PC.
++func EnrollPC(serverAddr, username, password, deviceName, existingDeviceID, rootCAPEM, pinnedSPKI string) (*AccountState, error) {
++	addr, host, err := NormalizeServerAddr(serverAddr)
++	if err != nil {
++		return nil, err
++	}
++	normUser, authKeyB64, e2eKeyHex, err := DeriveClientKeys(username, password)
++	if err != nil {
++		return nil, err
++	}
++	name := strings.TrimSpace(deviceName)
++	if name == "" {
++		if hn, herr := os.Hostname(); herr == nil && strings.TrimSpace(hn) != "" {
++			name = strings.TrimSpace(hn)
++		} else {
++			name = "Windows-PC"
++		}
++	}
++
++	privB64, pubB64, err := wgtunnel.GenerateWGKeyPair()
++	if err != nil {
++		return nil, err
++	}
++
++	var capturedSPKI string
++	var capturedLeaf *x509.Certificate
++	tlsCfg, err := wgtunnel.BuildPinnedTLSConfig(host, rootCAPEM, pinnedSPKI, &capturedSPKI, &capturedLeaf)
++	if err != nil {
++		return nil, err
++	}
++
++	client := &http.Client{
++		Timeout:   15 * time.Second,
++		Transport: &http.Transport{TLSClientConfig: tlsCfg},
++	}
++
++	reqBody, _ := json.Marshal(map[string]any{
++		"username":         normUser,
++		"authKey":          authKeyB64,
++		"deviceType":       "pc",
++		"deviceName":       name,
++		"wgPublicKey":      pubB64,
++		"existingDeviceId": strings.TrimSpace(existingDeviceID),
++	})
++
++	resp, err := client.Post("https://"+addr+"/api/v1/devices/enroll", "application/json", bytes.NewReader(reqBody))
++	if err != nil {
++		return nil, fmt.Errorf("connect coord server %s: %w", addr, err)
++	}
++	defer resp.Body.Close()
++
++	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
++	if err != nil {
++		return nil, err
++	}
++	if resp.StatusCode != http.StatusOK {
++		return nil, parseCoordError(resp.StatusCode, body)
++	}
++
++	var out enrollResponse
++	if err := json.Unmarshal(body, &out); err != nil {
++		return nil, fmt.Errorf("invalid enroll response: %w", err)
++	}
++	if out.DeviceID == "" || out.DeviceToken == "" || out.WGEndpoint == "" || out.ServerPublicKey == "" || out.AssignedIP == "" {
++		return nil, errors.New("incomplete enroll response from coord server")
++	}
++
++	effectiveRoot := strings.TrimSpace(rootCAPEM)
++	if effectiveRoot == "" && strings.TrimSpace(out.RootCAPEM) != "" {
++		if capturedLeaf != nil {
++			pool := x509.NewCertPool()
++			if pool.AppendCertsFromPEM([]byte(out.RootCAPEM)) {
++				if _, verr := capturedLeaf.Verify(x509.VerifyOptions{Roots: pool, DNSName: host}); verr != nil {
++					return nil, fmt.Errorf("returned root CA does not verify server leaf certificate: %w", verr)
++				}
++			}
++		}
++		effectiveRoot = out.RootCAPEM
++	}
++
++	allowed := strings.TrimSpace(out.AllowedIP)
++	if allowed == "" {
++		allowed = "10.8.0.1/32"
++	}
++	targetURL := strings.TrimSpace(out.TargetURL)
++	if targetURL == "" {
++		targetURL = "https://10.8.0.1"
++	}
++	mtu := out.MTU
++	if mtu < 576 || mtu > 1500 {
++		mtu = 1280
++	}
++
++	return &AccountState{
++		ServerAddr:      addr,
++		Username:        out.Username,
++		DeviceID:        out.DeviceID,
++		DeviceToken:     out.DeviceToken,
++		DeviceName:      name,
++		WGPrivateKey:    privB64,
++		WGPublicKey:     pubB64,
++		WGEndpoint:      out.WGEndpoint,
++		ServerPublicKey: out.ServerPublicKey,
++		AssignedIP:      out.AssignedIP,
++		AllowedIP:       allowed,
++		TargetURL:       targetURL,
++		MTU:             mtu,
++		E2EKeyHex:       e2eKeyHex,
++		RootCAPEM:       effectiveRoot,
++		PinnedSPKI:      capturedSPKI,
++	}, nil
++}
++
++// RefreshPC refreshes tunnel parameters from agy-coord using the stored device token.
++func RefreshPC(st *AccountState) (*AccountState, error) {
++	if st == nil || st.DeviceToken == "" {
++		return nil, errors.New("account not enrolled")
++	}
++	addr, host, err := NormalizeServerAddr(st.ServerAddr)
++	if err != nil {
++		return nil, err
++	}
++	tlsCfg, err := wgtunnel.BuildPinnedTLSConfig(host, st.RootCAPEM, st.PinnedSPKI, nil, nil)
++	if err != nil {
++		return nil, err
++	}
++	client := &http.Client{
++		Timeout:   10 * time.Second,
++		Transport: &http.Transport{TLSClientConfig: tlsCfg},
++	}
++
++	reqBody, _ := json.Marshal(map[string]string{
++		"wgPublicKey": st.WGPublicKey,
++		"deviceName":  st.DeviceName,
++	})
++	req, err := http.NewRequest(http.MethodPost, "https://"+addr+"/api/v1/devices/refresh", bytes.NewReader(reqBody))
++	if err != nil {
++		return nil, err
++	}
++	req.Header.Set("Authorization", "Bearer "+st.DeviceToken)
++	req.Header.Set("Content-Type", "application/json")
++
++	resp, err := client.Do(req)
++	if err != nil {
++		return nil, err
++	}
++	defer resp.Body.Close()
++
++	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
++	if err != nil {
++		return nil, err
++	}
++	if resp.StatusCode != http.StatusOK {
++		return nil, parseCoordError(resp.StatusCode, body)
++	}
++
++	var out enrollResponse
++	if err := json.Unmarshal(body, &out); err != nil {
++		return nil, err
++	}
++	updated := *st
++	if out.WGEndpoint != "" {
++		updated.WGEndpoint = out.WGEndpoint
++	}
++	if out.ServerPublicKey != "" {
++		updated.ServerPublicKey = out.ServerPublicKey
++	}
++	if out.AssignedIP != "" {
++		updated.AssignedIP = out.AssignedIP
++	}
++	if out.RootCAPEM != "" {
++		updated.RootCAPEM = out.RootCAPEM
++	}
++	if out.TargetURL != "" {
++		updated.TargetURL = out.TargetURL
++	}
++	return &updated, nil
++}
++
++// LogoutPC revokes this PC from agy-coord.
++func LogoutPC(st *AccountState) error {
++	if st == nil || st.DeviceToken == "" {
++		return nil
++	}
++	addr, host, err := NormalizeServerAddr(st.ServerAddr)
++	if err != nil {
++		return err
++	}
++	tlsCfg, err := wgtunnel.BuildPinnedTLSConfig(host, st.RootCAPEM, st.PinnedSPKI, nil, nil)
++	if err != nil {
++		return err
++	}
++	client := &http.Client{
++		Timeout:   3 * time.Second,
++		Transport: &http.Transport{TLSClientConfig: tlsCfg},
++	}
++	req, err := http.NewRequest(http.MethodPost, "https://"+addr+"/api/v1/devices/logout", nil)
++	if err != nil {
++		return err
++	}
++	req.Header.Set("Authorization", "Bearer "+st.DeviceToken)
++	resp, err := client.Do(req)
++	if err != nil {
++		return err
++	}
++	_ = resp.Body.Close()
++	return nil
++}
++
++// SendHeartbeat notifies agy-coord over the WireGuard tunnel that this PC is online.
++func SendHeartbeat(client *http.Client, targetURL, deviceToken, deviceName string, lsReady bool) error {
++	if client == nil {
++		return errors.New("tunnel HTTP client unavailable")
++	}
++	base := strings.TrimRight(strings.TrimSpace(targetURL), "/")
++	if base == "" {
++		base = "https://10.8.0.1"
++	}
++	payload, _ := json.Marshal(map[string]any{
++		"lsReady":    lsReady,
++		"deviceName": deviceName,
++	})
++	req, err := http.NewRequest(http.MethodPost, base+"/__coord/api/v1/heartbeat", bytes.NewReader(payload))
++	if err != nil {
++		return err
++	}
++	req.Header.Set("Content-Type", "application/json")
++	if deviceToken != "" {
++		req.Header.Set("Authorization", "Bearer "+deviceToken)
++	}
++	resp, err := client.Do(req)
++	if err != nil {
++		return err
++	}
++	defer resp.Body.Close()
++	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
++	if resp.StatusCode != http.StatusOK {
++		return parseCoordError(resp.StatusCode, body)
++	}
++	return nil
++}
++
++// ListAccountDevices fetches all devices enrolled under the current account via tunnel.
++func ListAccountDevices(client *http.Client, targetURL, deviceToken string) ([]DeviceInfo, error) {
++	if client == nil {
++		return nil, errors.New("tunnel HTTP client unavailable")
++	}
++	base := strings.TrimRight(strings.TrimSpace(targetURL), "/")
++	if base == "" {
++		base = "https://10.8.0.1"
++	}
++	req, err := http.NewRequest(http.MethodGet, base+"/__coord/api/v1/devices", nil)
++	if err != nil {
++		return nil, err
++	}
++	if deviceToken != "" {
++		req.Header.Set("Authorization", "Bearer "+deviceToken)
++	}
++	resp, err := client.Do(req)
++	if err != nil {
++		return nil, err
++	}
++	defer resp.Body.Close()
++
++	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
++	if err != nil {
++		return nil, err
++	}
++	if resp.StatusCode != http.StatusOK {
++		return nil, parseCoordError(resp.StatusCode, body)
++	}
++	var doc struct {
++		Devices []DeviceInfo `json:"devices"`
++	}
++	if err := json.Unmarshal(body, &doc); err != nil {
++		return nil, err
++	}
++	return doc.Devices, nil
++}
++
++// RevokeAccountDevice revokes a device belonging to the current account via tunnel.
++func RevokeAccountDevice(client *http.Client, targetURL, deviceToken, deviceID string) error {
++	if client == nil {
++		return errors.New("tunnel HTTP client unavailable")
++	}
++	base := strings.TrimRight(strings.TrimSpace(targetURL), "/")
++	if base == "" {
++		base = "https://10.8.0.1"
++	}
++	payload, _ := json.Marshal(map[string]string{"deviceId": deviceID})
++	req, err := http.NewRequest(http.MethodPost, base+"/__coord/api/v1/devices/revoke", bytes.NewReader(payload))
++	if err != nil {
++		return err
++	}
++	req.Header.Set("Content-Type", "application/json")
++	if deviceToken != "" {
++		req.Header.Set("Authorization", "Bearer "+deviceToken)
++	}
++	resp, err := client.Do(req)
++	if err != nil {
++		return err
++	}
++	defer resp.Body.Close()
++	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
++	if resp.StatusCode != http.StatusOK {
++		return parseCoordError(resp.StatusCode, body)
++	}
++	return nil
++}
++
++type CoordHTTPError struct {
++	StatusCode int
++	Message    string
++}
++
++func (e *CoordHTTPError) Error() string {
++	return e.Message
++}
++
++func parseCoordError(code int, body []byte) error {
++	var errDoc struct {
++		Error string `json:"error"`
++	}
++	if json.Unmarshal(body, &errDoc) == nil && errDoc.Error != "" {
++		return &CoordHTTPError{StatusCode: code, Message: errDoc.Error}
++	}
++	return &CoordHTTPError{StatusCode: code, Message: fmt.Sprintf("coord HTTP %d", code)}
++}
+diff --git a/internal/coordclient/coordclient_test.go b/internal/coordclient/coordclient_test.go
+new file mode 100644
+index 0000000..113ac32
+--- /dev/null
++++ b/internal/coordclient/coordclient_test.go
+@@ -0,0 +1,208 @@
++package coordclient
++
++import (
++	"crypto/ecdsa"
++	"crypto/elliptic"
++	"crypto/hmac"
++	"crypto/rand"
++	"crypto/sha256"
++	"crypto/tls"
++	"crypto/x509"
++	"crypto/x509/pkix"
++	"encoding/base64"
++	"encoding/hex"
++	"encoding/json"
++	"encoding/pem"
++	"math/big"
++	"net"
++	"net/http"
++	"path/filepath"
++	"testing"
++	"time"
++)
++
++func buildSignTestTicket(t *testing.T, e2eKeyHex, user, phoneID, targetPC string, iatOffset, expOffset time.Duration) string {
++	t.Helper()
++	keyBytes, err := hex.DecodeString(e2eKeyHex)
++	if err != nil {
++		t.Fatal(err)
++	}
++	now := time.Now()
++	raw, _ := json.Marshal(map[string]any{
++		"v":   3,
++		"u":   user,
++		"d":   phoneID,
++		"t":   targetPC,
++		"iat": now.Add(iatOffset).Unix(),
++		"exp": now.Add(expOffset).Unix(),
++		"n":   "0123456789abcdef0123456789abcdef",
++	})
++	payloadB64 := base64.RawURLEncoding.EncodeToString(raw)
++	mac := hmac.New(sha256.New, keyBytes)
++	_, _ = mac.Write([]byte("agy-sso-v3:" + payloadB64))
++	sigB64 := base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
++	return payloadB64 + "." + sigB64
++}
++
++func TestVerifySSOTicketAndReplay(t *testing.T) {
++	u, _, e2e, err := DeriveClientKeys("Alice", "secret-pass-123")
++	if err != nil {
++		t.Fatal(err)
++	}
++	_, _, wrongE2E, _ := DeriveClientKeys("Alice", "wrong-pass-456")
++
++	replay := NewReplayCache()
++	ticket := buildSignTestTicket(t, e2e, u, "dev_phone", "dev_pc1", 0, 90*time.Second)
++
++	if !VerifySSOTicket(ticket, e2e, "alice", "dev_pc1", replay, true) {
++		t.Fatal("peekOnly should validate without consuming")
++	}
++	if VerifySSOTicket(ticket, wrongE2E, "alice", "dev_pc1", replay, false) {
++		t.Fatal("wrong e2e key must fail")
++	}
++	if VerifySSOTicket(ticket, e2e, "bob", "dev_pc1", replay, false) {
++		t.Fatal("wrong username must fail")
++	}
++	if VerifySSOTicket(ticket, e2e, "alice", "dev_pc2", replay, false) {
++		t.Fatal("mismatched target PC ID must fail")
++	}
++	if !VerifySSOTicket(ticket, e2e, "alice", "dev_pc1", replay, false) {
++		t.Fatal("valid ticket should pass first consume")
++	}
++	if VerifySSOTicket(ticket, e2e, "alice", "dev_pc1", replay, false) {
++		t.Fatal("replayed ticket must be rejected")
++	}
++
++	expired := buildSignTestTicket(t, e2e, u, "dev_phone", "", -5*time.Minute, -3*time.Minute)
++	if VerifySSOTicket(expired, e2e, "alice", "dev_pc1", replay, false) {
++		t.Fatal("expired ticket must be rejected")
++	}
++}
++
++func TestDPAPIAccountStateRoundTrip(t *testing.T) {
++	path := filepath.Join(t.TempDir(), "account.dpapi")
++	want := &AccountState{
++		ServerAddr:      "203.0.113.10:51821",
++		Username:        "alice",
++		DeviceID:        "dev_pc1",
++		DeviceToken:     "tok_123",
++		DeviceName:      "Home-PC",
++		WGPrivateKey:    "priv",
++		WGPublicKey:     "pub",
++		WGEndpoint:      "203.0.113.10:51820",
++		ServerPublicKey: "srvpub",
++		AssignedIP:      "10.8.0.10",
++		E2EKeyHex:       "00112233",
++	}
++	if err := SaveAccountState(path, want); err != nil {
++		t.Fatalf("SaveAccountState: %v", err)
++	}
++	got, err := LoadAccountState(path)
++	if err != nil {
++		t.Fatalf("LoadAccountState: %v", err)
++	}
++	if got == nil || got.Username != want.Username || got.DeviceToken != want.DeviceToken || got.E2EKeyHex != want.E2EKeyHex {
++		t.Fatalf("loaded mismatch: got %+v want %+v", got, want)
++	}
++	if err := ClearAccountState(path); err != nil {
++		t.Fatal(err)
++	}
++	gone, err := LoadAccountState(path)
++	if err != nil || gone != nil {
++		t.Fatalf("expected nil after clear, got (%+v, %v)", gone, err)
++	}
++}
++
++func TestEnrollRefreshLogoutPC(t *testing.T) {
++	caKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
++	caTmpl := &x509.Certificate{
++		SerialNumber:          big.NewInt(1),
++		Subject:               pkix.Name{CommonName: "Test CA"},
++		NotBefore:             time.Now().Add(-time.Hour),
++		NotAfter:              time.Now().Add(time.Hour),
++		KeyUsage:              x509.KeyUsageCertSign,
++		BasicConstraintsValid: true,
++		IsCA:                  true,
++	}
++	caDER, _ := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
++	caCert, _ := x509.ParseCertificate(caDER)
++
++	leafKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
++	leafTmpl := &x509.Certificate{
++		SerialNumber: big.NewInt(2),
++		Subject:      pkix.Name{CommonName: "Test Server"},
++		NotBefore:    time.Now().Add(-time.Hour),
++		NotAfter:     time.Now().Add(time.Hour),
++		KeyUsage:     x509.KeyUsageDigitalSignature,
++		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
++		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
++	}
++	leafDER, _ := x509.CreateCertificate(rand.Reader, leafTmpl, caCert, &leafKey.PublicKey, caKey)
++	rootPEM := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER}))
++	leafKeyDER, _ := x509.MarshalECPrivateKey(leafKey)
++	pair, _ := tls.X509KeyPair(
++		pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leafDER}),
++		pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: leafKeyDER}),
++	)
++
++	ln, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer ln.Close()
++
++	mux := http.NewServeMux()
++	mux.HandleFunc("/api/v1/devices/enroll", func(w http.ResponseWriter, r *http.Request) {
++		_ = json.NewEncoder(w).Encode(map[string]any{
++			"deviceId":        "dev_pc1",
++			"deviceToken":     "tok_pc1",
++			"username":        "alice",
++			"assignedIP":      "10.8.0.10",
++			"wgEndpoint":      "127.0.0.1:51820",
++			"serverPublicKey": "srvPubKeyPlaceholder123456789012345678901=",
++			"rootCAPEM":       rootPEM,
++		})
++	})
++	mux.HandleFunc("/api/v1/devices/refresh", func(w http.ResponseWriter, r *http.Request) {
++		_ = json.NewEncoder(w).Encode(map[string]any{
++			"deviceId":        "dev_pc1",
++			"username":        "alice",
++			"assignedIP":      "10.8.0.10",
++			"wgEndpoint":      "127.0.0.1:51829",
++			"serverPublicKey": "srvPubKeyPlaceholder123456789012345678901=",
++			"rootCAPEM":       rootPEM,
++		})
++	})
++	mux.HandleFunc("/api/v1/devices/logout", func(w http.ResponseWriter, r *http.Request) {
++		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
++	})
++
++	srv := &http.Server{Handler: mux}
++	go func() {
++		_ = srv.Serve(tls.NewListener(ln, &tls.Config{
++			MinVersion:   tls.VersionTLS13,
++			Certificates: []tls.Certificate{pair},
++		}))
++	}()
++	defer srv.Close()
++
++	st, err := EnrollPC(ln.Addr().String(), "Alice", "secret-pass-123", "My-PC", "", "", "")
++	if err != nil {
++		t.Fatalf("EnrollPC: %v", err)
++	}
++	if st.AssignedIP != "10.8.0.10" || st.DeviceID != "dev_pc1" || st.PinnedSPKI == "" {
++		t.Fatalf("unexpected AccountState: %+v", st)
++	}
++
++	refreshed, err := RefreshPC(st)
++	if err != nil {
++		t.Fatalf("RefreshPC: %v", err)
++	}
++	if refreshed.WGEndpoint != "127.0.0.1:51829" {
++		t.Fatalf("refreshed endpoint = %q, want 127.0.0.1:51829", refreshed.WGEndpoint)
++	}
++
++	if err := LogoutPC(refreshed); err != nil {
++		t.Fatalf("LogoutPC: %v", err)
++	}
++}
+diff --git a/internal/coordclient/crypto.go b/internal/coordclient/crypto.go
+new file mode 100644
+index 0000000..92a0900
+--- /dev/null
++++ b/internal/coordclient/crypto.go
+@@ -0,0 +1,182 @@
++package coordclient
++
++import (
++	"crypto/hmac"
++	"crypto/sha256"
++	"encoding/base64"
++	"encoding/hex"
++	"encoding/json"
++	"errors"
++	"regexp"
++	"strings"
++	"sync"
++	"time"
++
++	"golang.org/x/crypto/argon2"
++	"golang.org/x/crypto/hkdf"
++)
++
++const (
++	clientSaltPrefix = "agy-remote-v3-client-salt:"
++	hkdfAuthInfo     = "agy-remote-v3-coord-auth-key"
++	hkdfE2EInfo      = "agy-remote-v3-e2e-sso-key"
++
++	maxReplayEntries = 512
++	maxSSOSpanSec    = 180
++)
++
++var usernameRe = regexp.MustCompile(`^[a-z0-9_.-]{2,64}$`)
++
++// NormalizeUsername trims, lowercases, and validates an account username.
++func NormalizeUsername(raw string) (string, error) {
++	u := strings.ToLower(strings.TrimSpace(raw))
++	if !usernameRe.MatchString(u) {
++		return "", errors.New("username must be 2-64 chars of [a-z0-9_.-]")
++	}
++	return u, nil
++}
++
++// DeriveClientKeys computes the deterministic authKey and e2eKey from username + password.
++func DeriveClientKeys(username, password string) (normUser, authKeyB64, e2eKeyHex string, err error) {
++	normUser, err = NormalizeUsername(username)
++	if err != nil {
++		return "", "", "", err
++	}
++	if len(password) < 8 {
++		return "", "", "", errors.New("password must be at least 8 characters")
++	}
++
++	salt := sha256.Sum256([]byte(clientSaltPrefix + normUser))
++	master := argon2.IDKey([]byte(password), salt[:], 3, 64*1024, 4, 32)
++
++	authReader := hkdf.New(sha256.New, master, nil, []byte(hkdfAuthInfo))
++	authKey := make([]byte, 32)
++	if _, err := authReader.Read(authKey); err != nil {
++		return "", "", "", err
++	}
++
++	e2eReader := hkdf.New(sha256.New, master, nil, []byte(hkdfE2EInfo))
++	e2eKey := make([]byte, 32)
++	if _, err := e2eReader.Read(e2eKey); err != nil {
++		return "", "", "", err
++	}
++
++	return normUser, base64.RawURLEncoding.EncodeToString(authKey), hex.EncodeToString(e2eKey), nil
++}
++
++// ReplayCache tracks consumed SSO ticket digests so a ticket can only be redeemed once.
++type ReplayCache struct {
++	mu   sync.Mutex
++	seen map[string]time.Time
++}
++
++func NewReplayCache() *ReplayCache {
++	return &ReplayCache{seen: make(map[string]time.Time)}
++}
++
++func (c *ReplayCache) evictExpiredLocked(now time.Time) {
++	for k, exp := range c.seen {
++		if now.After(exp) {
++			delete(c.seen, k)
++		}
++	}
++}
++
++func (c *ReplayCache) has(key string, now time.Time) bool {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	c.evictExpiredLocked(now)
++	exp, ok := c.seen[key]
++	return ok && now.Before(exp)
++}
++
++func (c *ReplayCache) consume(key string, exp time.Time, now time.Time) bool {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	c.evictExpiredLocked(now)
++	if prevExp, ok := c.seen[key]; ok && now.Before(prevExp) {
++		return false
++	}
++	for len(c.seen) >= maxReplayEntries {
++		var oldestK string
++		var oldestExp time.Time
++		for k, t := range c.seen {
++			if oldestK == "" || t.Before(oldestExp) {
++				oldestK = k
++				oldestExp = t
++			}
++		}
++		if oldestK == "" {
++			break
++		}
++		delete(c.seen, oldestK)
++	}
++	c.seen[key] = exp
++	return true
++}
++
++// VerifySSOTicket verifies an HMAC-SHA256 signed v3 SSO ticket against the
++// local account e2eKey and enforces single-use replay protection.
++func VerifySSOTicket(ticket, e2eKeyHex, expectedUser, expectedPCID string, replay *ReplayCache, peekOnly bool) bool {
++	parts := strings.Split(strings.TrimSpace(ticket), ".")
++	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
++		return false
++	}
++
++	e2eKey, err := hex.DecodeString(strings.TrimSpace(e2eKeyHex))
++	if err != nil || len(e2eKey) != 32 {
++		return false
++	}
++
++	gotSig, err := base64.RawURLEncoding.DecodeString(parts[1])
++	if err != nil || len(gotSig) != sha256.Size {
++		return false
++	}
++	mac := hmac.New(sha256.New, e2eKey)
++	_, _ = mac.Write([]byte("agy-sso-v3:" + parts[0]))
++	if !hmac.Equal(gotSig, mac.Sum(nil)) {
++		return false
++	}
++
++	rawClaims, err := base64.RawURLEncoding.DecodeString(parts[0])
++	if err != nil {
++		return false
++	}
++	var claims struct {
++		V   int    `json:"v"`
++		U   string `json:"u"`
++		D   string `json:"d"`
++		T   string `json:"t"`
++		Iat int64  `json:"iat"`
++		Exp int64  `json:"exp"`
++		N   string `json:"n"`
++	}
++	if err := json.Unmarshal(rawClaims, &claims); err != nil {
++		return false
++	}
++	if claims.V != 3 || claims.U != expectedUser || len(claims.N) < 16 {
++		return false
++	}
++	if claims.T != "" && expectedPCID != "" && claims.T != expectedPCID {
++		return false
++	}
++	if claims.Exp <= claims.Iat || claims.Exp-claims.Iat > maxSSOSpanSec {
++		return false
++	}
++	now := time.Now()
++	nowUnix := now.Unix()
++	if nowUnix < claims.Iat-60 || nowUnix > claims.Exp+30 {
++		return false
++	}
++
++	if replay == nil {
++		return true
++	}
++	sum := sha256.Sum256([]byte(parts[0] + "." + parts[1]))
++	digest := hex.EncodeToString(sum[:])
++	expTime := time.Unix(claims.Exp+35, 0)
++	if peekOnly {
++		return !replay.has(digest, now)
++	}
++	return replay.consume(digest, expTime, now)
++}
+diff --git a/internal/coordclient/dpapi_other.go b/internal/coordclient/dpapi_other.go
+new file mode 100644
+index 0000000..b863569
+--- /dev/null
++++ b/internal/coordclient/dpapi_other.go
+@@ -0,0 +1,72 @@
++//go:build !windows
++
++package coordclient
++
++import (
++	"encoding/json"
++	"os"
++	"path/filepath"
++)
++
++// SaveAccountState stores AccountState with owner-only permissions on non-Windows hosts.
++func SaveAccountState(path string, st *AccountState) error {
++	if st == nil {
++		return ClearAccountState(path)
++	}
++	raw, err := json.MarshalIndent(st, "", "  ")
++	if err != nil {
++		return err
++	}
++	dir := filepath.Dir(path)
++	if err := os.MkdirAll(dir, 0o700); err != nil {
++		return err
++	}
++	tmp, err := os.CreateTemp(dir, ".account-*.tmp")
++	if err != nil {
++		return err
++	}
++	tmpName := tmp.Name()
++	defer func() { _ = os.Remove(tmpName) }()
++
++	if err := tmp.Chmod(0o600); err != nil {
++		_ = tmp.Close()
++		return err
++	}
++	if _, err := tmp.Write(raw); err != nil {
++		_ = tmp.Close()
++		return err
++	}
++	if err := tmp.Sync(); err != nil {
++		_ = tmp.Close()
++		return err
++	}
++	if err := tmp.Close(); err != nil {
++		return err
++	}
++	return os.Rename(tmpName, path)
++}
++
++// LoadAccountState loads AccountState from disk. Returns (nil, nil) if absent.
++func LoadAccountState(path string) (*AccountState, error) {
++	raw, err := os.ReadFile(path)
++	if err != nil {
++		if os.IsNotExist(err) {
++			return nil, nil
++		}
++		return nil, err
++	}
++	var st AccountState
++	if err := json.Unmarshal(raw, &st); err != nil {
++		return nil, err
++	}
++	return &st, nil
++}
++
++// ClearAccountState deletes any persisted account state file.
++func ClearAccountState(path string) error {
++	err := os.Remove(path)
++	if os.IsNotExist(err) {
++		return nil
++	}
++	return err
++}
+diff --git a/internal/coordclient/dpapi_windows.go b/internal/coordclient/dpapi_windows.go
+new file mode 100644
+index 0000000..7b7f611
+--- /dev/null
++++ b/internal/coordclient/dpapi_windows.go
+@@ -0,0 +1,126 @@
++//go:build windows
++
++package coordclient
++
++import (
++	"encoding/json"
++	"os"
++	"path/filepath"
++	"unsafe"
++
++	"golang.org/x/sys/windows"
++)
++
++const dpapiMagicPrefix = "AGYDPAPI1:"
++
++func protectBytes(plain []byte) ([]byte, error) {
++	if len(plain) == 0 {
++		return nil, nil
++	}
++	in := windows.DataBlob{
++		Size: uint32(len(plain)),
++		Data: &plain[0],
++	}
++	var out windows.DataBlob
++	desc, _ := windows.UTF16PtrFromString("AntigravityRemoteAccount")
++	if err := windows.CryptProtectData(&in, desc, nil, 0, nil, windows.CRYPTPROTECT_UI_FORBIDDEN, &out); err != nil {
++		return nil, err
++	}
++	defer windows.LocalFree(windows.Handle(unsafe.Pointer(out.Data)))
++
++	cipherBytes := make([]byte, out.Size)
++	copy(cipherBytes, unsafe.Slice(out.Data, out.Size))
++	return append([]byte(dpapiMagicPrefix), cipherBytes...), nil
++}
++
++func unprotectBytes(stored []byte) ([]byte, error) {
++	if len(stored) <= len(dpapiMagicPrefix) {
++		return nil, os.ErrInvalid
++	}
++	payload := stored[len(dpapiMagicPrefix):]
++	in := windows.DataBlob{
++		Size: uint32(len(payload)),
++		Data: &payload[0],
++	}
++	var out windows.DataBlob
++	if err := windows.CryptUnprotectData(&in, nil, nil, 0, nil, windows.CRYPTPROTECT_UI_FORBIDDEN, &out); err != nil {
++		return nil, err
++	}
++	defer windows.LocalFree(windows.Handle(unsafe.Pointer(out.Data)))
++
++	plain := make([]byte, out.Size)
++	copy(plain, unsafe.Slice(out.Data, out.Size))
++	return plain, nil
++}
++
++// SaveAccountState encrypts AccountState using current Windows user DPAPI and writes atomically.
++func SaveAccountState(path string, st *AccountState) error {
++	if st == nil {
++		return ClearAccountState(path)
++	}
++	raw, err := json.Marshal(st)
++	if err != nil {
++		return err
++	}
++	encrypted, err := protectBytes(raw)
++	if err != nil {
++		return err
++	}
++
++	dir := filepath.Dir(path)
++	if err := os.MkdirAll(dir, 0o700); err != nil {
++		return err
++	}
++	tmp, err := os.CreateTemp(dir, ".account-*.tmp")
++	if err != nil {
++		return err
++	}
++	tmpName := tmp.Name()
++	defer func() { _ = os.Remove(tmpName) }()
++
++	if err := tmp.Chmod(0o600); err != nil {
++		_ = tmp.Close()
++		return err
++	}
++	if _, err := tmp.Write(encrypted); err != nil {
++		_ = tmp.Close()
++		return err
++	}
++	if err := tmp.Sync(); err != nil {
++		_ = tmp.Close()
++		return err
++	}
++	if err := tmp.Close(); err != nil {
++		return err
++	}
++	return os.Rename(tmpName, path)
++}
++
++// LoadAccountState reads and decrypts AccountState from disk. Returns (nil, nil) if absent.
++func LoadAccountState(path string) (*AccountState, error) {
++	stored, err := os.ReadFile(path)
++	if err != nil {
++		if os.IsNotExist(err) {
++			return nil, nil
++		}
++		return nil, err
++	}
++	plain, err := unprotectBytes(stored)
++	if err != nil {
++		return nil, err
++	}
++	var st AccountState
++	if err := json.Unmarshal(plain, &st); err != nil {
++		return nil, err
++	}
++	return &st, nil
++}
++
++// ClearAccountState deletes any persisted account state file.
++func ClearAccountState(path string) error {
++	err := os.Remove(path)
++	if os.IsNotExist(err) {
++		return nil
++	}
++	return err
++}
+diff --git a/internal/lsproc/discover_windows.go b/internal/lsproc/discover_windows.go
+index 2d0cbe2..2cb1181 100644
+--- a/internal/lsproc/discover_windows.go
++++ b/internal/lsproc/discover_windows.go
+@@ -13,7 +13,9 @@ import (
+ )
+ 
+ func powershell(ctx context.Context, script string) (string, error) {
+-	out, err := exec.CommandContext(ctx, "powershell", "-NoProfile", "-NonInteractive", "-Command", script).Output()
++	cmd := exec.CommandContext(ctx, "powershell", "-NoProfile", "-NonInteractive", "-Command", script)
++	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
++	out, err := cmd.Output()
+ 	return string(out), err
+ }
+ 
+diff --git a/internal/lsproc/geminiconfig.go b/internal/lsproc/geminiconfig.go
+index d695b28..b103803 100644
+--- a/internal/lsproc/geminiconfig.go
++++ b/internal/lsproc/geminiconfig.go
+@@ -76,3 +76,44 @@ func EnableRemoteControl(geminiDir string) (changed bool, err error) {
+ 	}
+ 	return true, nil
+ }
++
++// DisableRemoteControl ensures remoteControlEnabled is false in Antigravity's
++// settings, reporting whether anything changed. It returns ErrConfigMissing when
++// the settings file does not exist yet.
++func DisableRemoteControl(geminiDir string) (changed bool, err error) {
++	path := filepath.Join(geminiDir, "config", "config.json")
++
++	data, err := os.ReadFile(path)
++	if err != nil {
++		if os.IsNotExist(err) {
++			return false, ErrConfigMissing
++		}
++		return false, err
++	}
++
++	var cfg map[string]any
++	if err := json.Unmarshal(data, &cfg); err != nil {
++		return false, fmt.Errorf("parse %s: %w", path, err)
++	}
++
++	settings, ok := cfg["userSettings"].(map[string]any)
++	if !ok {
++		return false, nil
++	}
++
++	enabled, hasKey := settings["remoteControlEnabled"].(bool)
++	if !hasKey || !enabled {
++		return false, nil
++	}
++
++	settings["remoteControlEnabled"] = false
++
++	out, err := json.MarshalIndent(cfg, "", "  ")
++	if err != nil {
++		return false, err
++	}
++	if err := os.WriteFile(path, append(out, '\n'), 0o644); err != nil {
++		return false, err
++	}
++	return true, nil
++}
+diff --git a/internal/lsproc/geminiconfig_test.go b/internal/lsproc/geminiconfig_test.go
+new file mode 100644
+index 0000000..e261fa4
+--- /dev/null
++++ b/internal/lsproc/geminiconfig_test.go
+@@ -0,0 +1,57 @@
++package lsproc
++
++import (
++	"encoding/json"
++	"errors"
++	"os"
++	"path/filepath"
++	"testing"
++)
++
++func TestDisableRemoteControl(t *testing.T) {
++	dir := t.TempDir()
++
++	changed, err := DisableRemoteControl(dir)
++	if !errors.Is(err, ErrConfigMissing) || changed {
++		t.Fatalf("missing file: got changed=%v err=%v, want false, ErrConfigMissing", changed, err)
++	}
++
++	cfgDir := filepath.Join(dir, "config")
++	if err := os.MkdirAll(cfgDir, 0o755); err != nil {
++		t.Fatal(err)
++	}
++	cfgPath := filepath.Join(cfgDir, "config.json")
++	initial := "{\n  \"userSettings\": {\n    \"remoteControlEnabled\": true,\n    \"themeMode\": \"dark\"\n  },\n  \"plugins\": [\"superpowers\"]\n}\n"
++	if err := os.WriteFile(cfgPath, []byte(initial), 0o644); err != nil {
++		t.Fatal(err)
++	}
++
++	changed, err = DisableRemoteControl(dir)
++	if err != nil || !changed {
++		t.Fatalf("first disable: got changed=%v err=%v, want true, nil", changed, err)
++	}
++
++	raw, err := os.ReadFile(cfgPath)
++	if err != nil {
++		t.Fatal(err)
++	}
++	var parsed map[string]any
++	if err := json.Unmarshal(raw, &parsed); err != nil {
++		t.Fatal(err)
++	}
++	us := parsed["userSettings"].(map[string]any)
++	if us["remoteControlEnabled"] != false {
++		t.Fatalf("remoteControlEnabled = %v, want false", us["remoteControlEnabled"])
++	}
++	if us["themeMode"] != "dark" {
++		t.Fatalf("themeMode lost: %v", us["themeMode"])
++	}
++	if plugins, ok := parsed["plugins"].([]any); !ok || len(plugins) != 1 || plugins[0] != "superpowers" {
++		t.Fatalf("top-level plugins key lost: %v", parsed["plugins"])
++	}
++
++	changed, err = DisableRemoteControl(dir)
++	if err != nil || changed {
++		t.Fatalf("second disable: got changed=%v err=%v, want false, nil", changed, err)
++	}
++}
+diff --git a/internal/lsproc/launch.go b/internal/lsproc/launch.go
+index 54199ff..c397efe 100644
+--- a/internal/lsproc/launch.go
++++ b/internal/lsproc/launch.go
+@@ -302,10 +302,14 @@ func LaunchDesktopApp() error {
+ 	case "windows":
+ 		for _, path := range desktopAppCandidates() {
+ 			if _, err := os.Stat(path); err == nil {
+-				return exec.Command("cmd", "/C", "start", "", path).Start()
++				cmd := exec.Command("cmd", "/C", "start", "", path)
++				hideConsoleWindow(cmd)
++				return cmd.Start()
+ 			}
+ 		}
+-		if err := exec.Command("cmd", "/C", "start", "antigravity").Run(); err == nil {
++		cmd := exec.Command("cmd", "/C", "start", "antigravity")
++		hideConsoleWindow(cmd)
++		if err := cmd.Run(); err == nil {
+ 			return nil
+ 		}
+ 		return fmt.Errorf("Antigravity.exe not found")
+diff --git a/internal/lsproc/launch_other.go b/internal/lsproc/launch_other.go
+new file mode 100644
+index 0000000..19bb351
+--- /dev/null
++++ b/internal/lsproc/launch_other.go
+@@ -0,0 +1,7 @@
++//go:build !windows
++
++package lsproc
++
++import "os/exec"
++
++func hideConsoleWindow(_ *exec.Cmd) {}
+diff --git a/internal/lsproc/launch_windows.go b/internal/lsproc/launch_windows.go
+new file mode 100644
+index 0000000..2fd8e35
+--- /dev/null
++++ b/internal/lsproc/launch_windows.go
+@@ -0,0 +1,15 @@
++//go:build windows
++
++package lsproc
++
++import (
++	"os/exec"
++	"syscall"
++)
++
++func hideConsoleWindow(cmd *exec.Cmd) {
++	if cmd == nil {
++		return
++	}
++	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
++}
+diff --git a/internal/patches/patches_test.go b/internal/patches/patches_test.go
+index 8db91d2..a3858a3 100644
+--- a/internal/patches/patches_test.go
++++ b/internal/patches/patches_test.go
+@@ -366,6 +366,11 @@ func TestHTMLInjection(t *testing.T) {
+ 		`id="agy-signin-banner"`,
+ 		`/__agy/api/signin/status`,
+ 		`href="/apple-touch-icon.png"`,
++		`href="/manifest.webmanifest"`,
++		`name="apple-mobile-web-app-capable" content="yes"`,
++		`name="apple-mobile-web-app-status-bar-style" content="black-translucent"`,
++		`name="apple-mobile-web-app-title" content="Antigravity"`,
++		`name="theme-color" content="#111111"`,
+ 		`src="/main.js?agy=testkey"`,
+ 		`div[data-testid="user-input-step"] div.bg-card:has(.user-input-buttons-container)`,
+ 		`div[data-testid="user-input-step"] div.bg-card:has([data-testid="queued-decorators"])`,
+diff --git a/internal/patches/registry.go b/internal/patches/registry.go
+index 6824216..d76a4ea 100644
+--- a/internal/patches/registry.go
++++ b/internal/patches/registry.go
+@@ -1626,7 +1626,12 @@ func jsString(s string) string {
+ }
+ 
+ const appIcons = `<link rel="icon" type="image/x-icon" href="/favicon.ico">
+-<link rel="apple-touch-icon" href="/apple-touch-icon.png">`
++<link rel="apple-touch-icon" href="/apple-touch-icon.png">
++<link rel="manifest" href="/manifest.webmanifest">
++<meta name="apple-mobile-web-app-capable" content="yes">
++<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
++<meta name="apple-mobile-web-app-title" content="Antigravity">
++<meta name="theme-color" content="#111111">`
+ 
+ const touchAction = `<style id="agy-touch-action">
+ @media (pointer: coarse) {
+diff --git a/internal/systray/autostart_other.go b/internal/systray/autostart_other.go
+new file mode 100644
+index 0000000..0bde111
+--- /dev/null
++++ b/internal/systray/autostart_other.go
+@@ -0,0 +1,7 @@
++//go:build !windows
++
++package systray
++
++func IsAutoStartEnabled() bool { return false }
++
++func SetAutoStartEnabled(_ bool) error { return nil }
+diff --git a/internal/systray/autostart_windows.go b/internal/systray/autostart_windows.go
+new file mode 100644
+index 0000000..f18805c
+--- /dev/null
++++ b/internal/systray/autostart_windows.go
+@@ -0,0 +1,65 @@
++//go:build windows
++
++package systray
++
++import (
++	"fmt"
++	"os"
++	"strings"
++
++	"golang.org/x/sys/windows/registry"
++)
++
++const (
++	runRegPath   = `Software\Microsoft\Windows\CurrentVersion\Run`
++	runValueName = "AntigravityRemote"
++)
++
++// IsAutoStartEnabled reports whether HKCU Run contains our executable entry.
++func IsAutoStartEnabled() bool {
++	k, err := registry.OpenKey(registry.CURRENT_USER, runRegPath, registry.QUERY_VALUE)
++	if err != nil {
++		return false
++	}
++	defer k.Close()
++
++	val, _, err := k.GetStringValue(runValueName)
++	if err != nil || strings.TrimSpace(val) == "" {
++		return false
++	}
++	exe, err := os.Executable()
++	if err != nil {
++		return true
++	}
++	return strings.Contains(strings.ToLower(val), strings.ToLower(exe))
++}
++
++// SetAutoStartEnabled writes or deletes the HKCU Run startup value for the current user.
++func SetAutoStartEnabled(enabled bool) error {
++	if !enabled {
++		k, err := registry.OpenKey(registry.CURRENT_USER, runRegPath, registry.SET_VALUE)
++		if err != nil {
++			if err == registry.ErrNotExist {
++				return nil
++			}
++			return err
++		}
++		defer k.Close()
++		err = k.DeleteValue(runValueName)
++		if err == registry.ErrNotExist {
++			return nil
++		}
++		return err
++	}
++
++	exe, err := os.Executable()
++	if err != nil {
++		return err
++	}
++	k, _, err := registry.CreateKey(registry.CURRENT_USER, runRegPath, registry.SET_VALUE)
++	if err != nil {
++		return err
++	}
++	defer k.Close()
++	return k.SetStringValue(runValueName, fmt.Sprintf(`"%s"`, exe))
++}
+diff --git a/internal/systray/singleton_other.go b/internal/systray/singleton_other.go
+new file mode 100644
+index 0000000..d7a774d
+--- /dev/null
++++ b/internal/systray/singleton_other.go
+@@ -0,0 +1,7 @@
++//go:build !windows
++
++package systray
++
++func AcquireSingleton(_ string) (func(), bool, string) {
++	return func() {}, false, ""
++}
+diff --git a/internal/systray/singleton_windows.go b/internal/systray/singleton_windows.go
+new file mode 100644
+index 0000000..5765cee
+--- /dev/null
++++ b/internal/systray/singleton_windows.go
+@@ -0,0 +1,39 @@
++//go:build windows
++
++package systray
++
++import (
++	"errors"
++	"os"
++	"strings"
++
++	"golang.org/x/sys/windows"
++)
++
++const singletonMutexName = `Local\AntigravityRemotePC_Singleton`
++
++// AcquireSingleton acquires a per-user Windows named mutex. If another instance
++// is already running, it reads the saved loopback control URL (if any) and returns alreadyRunning=true.
++func AcquireSingleton(controlURLPath string) (release func(), alreadyRunning bool, existingURL string) {
++	namePtr, err := windows.UTF16PtrFromString(singletonMutexName)
++	if err != nil {
++		return func() {}, false, ""
++	}
++	h, err := windows.CreateMutex(nil, false, namePtr)
++	if h != 0 && errors.Is(err, windows.ERROR_ALREADY_EXISTS) {
++		_ = windows.CloseHandle(h)
++		if data, rerr := os.ReadFile(controlURLPath); rerr == nil {
++			u := strings.TrimSpace(string(data))
++			if strings.HasPrefix(u, "http://127.0.0.1:") {
++				existingURL = u
++			}
++		}
++		return func() {}, true, existingURL
++	}
++	if err != nil || h == 0 {
++		return func() {}, false, ""
++	}
++	return func() {
++		_ = windows.CloseHandle(h)
++	}, false, ""
++}
+diff --git a/internal/systray/tray_other.go b/internal/systray/tray_other.go
+new file mode 100644
+index 0000000..521c371
+--- /dev/null
++++ b/internal/systray/tray_other.go
+@@ -0,0 +1,11 @@
++//go:build !windows
++
++package systray
++
++type Tray struct{}
++
++func Start(_ []byte, _ State, _ Callbacks) *Tray { return &Tray{} }
++
++func (*Tray) SetState(_ State) {}
++
++func (*Tray) Close() {}
+diff --git a/internal/systray/tray_windows.go b/internal/systray/tray_windows.go
+new file mode 100644
+index 0000000..e6864ed
+--- /dev/null
++++ b/internal/systray/tray_windows.go
+@@ -0,0 +1,457 @@
++//go:build windows
++
++package systray
++
++import (
++	"fmt"
++	"runtime"
++	"sync"
++	"syscall"
++	"unsafe"
++
++	"golang.org/x/sys/windows"
++)
++
++const (
++	wmNull           = 0x0000
++	wmDestroy        = 0x0002
++	wmClose          = 0x0010
++	wmPowerBroadcast = 0x0218
++	wmLButtonDblClk  = 0x0203
++	wmRButtonUp      = 0x0205
++	wmApp            = 0x8000
++
++	wmTrayCallback = wmApp + 1
++	wmUpdateTray   = wmApp + 2
++	wmQuitTray     = wmApp + 3
++
++	pbtAPMResumeAutomatic = 0x0012
++	pbtAPMResumeSuspend   = 0x0007
++
++	nimAdd    = 0x00000000
++	nimModify = 0x00000001
++	nimDelete = 0x00000002
++
++	nifMessage = 0x00000001
++	nifIcon    = 0x00000002
++	nifTip     = 0x00000004
++
++	mfString    = 0x00000000
++	mfChecked   = 0x00000008
++	mfGrayed    = 0x00000001
++	mfSeparator = 0x00000800
++
++	tpmLeftAlign   = 0x0000
++	tpmBottomAlign = 0x0020
++	tpmReturnCmd   = 0x0100
++
++	idiApplication = 32512
++
++	menuCmdOpen      = 1002
++	menuCmdPause     = 1003
++	menuCmdAutoStart = 1004
++	menuCmdQuit      = 1005
++)
++
++var (
++	user32DLL   = windows.NewLazySystemDLL("user32.dll")
++	shell32DLL  = windows.NewLazySystemDLL("shell32.dll")
++	kernel32DLL = windows.NewLazySystemDLL("kernel32.dll")
++
++	procRegisterClassExW         = user32DLL.NewProc("RegisterClassExW")
++	procCreateWindowExW          = user32DLL.NewProc("CreateWindowExW")
++	procDestroyWindow            = user32DLL.NewProc("DestroyWindow")
++	procDefWindowProcW           = user32DLL.NewProc("DefWindowProcW")
++	procGetMessageW              = user32DLL.NewProc("GetMessageW")
++	procTranslateMessage         = user32DLL.NewProc("TranslateMessage")
++	procDispatchMessageW         = user32DLL.NewProc("DispatchMessageW")
++	procPostQuitMessage          = user32DLL.NewProc("PostQuitMessage")
++	procPostMessageW             = user32DLL.NewProc("PostMessageW")
++	procLoadIconW                = user32DLL.NewProc("LoadIconW")
++	procCreateIconFromResourceEx = user32DLL.NewProc("CreateIconFromResourceEx")
++	procDestroyIcon              = user32DLL.NewProc("DestroyIcon")
++	procCreatePopupMenu          = user32DLL.NewProc("CreatePopupMenu")
++	procDestroyMenu              = user32DLL.NewProc("DestroyMenu")
++	procAppendMenuW              = user32DLL.NewProc("AppendMenuW")
++	procTrackPopupMenu           = user32DLL.NewProc("TrackPopupMenu")
++	procSetForegroundWindow      = user32DLL.NewProc("SetForegroundWindow")
++	procGetCursorPos             = user32DLL.NewProc("GetCursorPos")
++	procRegisterWindowMessageW   = user32DLL.NewProc("RegisterWindowMessageW")
++
++	procShellNotifyIconW = shell32DLL.NewProc("Shell_NotifyIconW")
++	procGetModuleHandleW = kernel32DLL.NewProc("GetModuleHandleW")
++)
++
++type wndClassExW struct {
++	cbSize        uint32
++	style         uint32
++	lpfnWndProc   uintptr
++	cbClsExtra    int32
++	cbWndExtra    int32
++	hInstance     uintptr
++	hIcon         uintptr
++	hCursor       uintptr
++	hbrBackground uintptr
++	lpszMenuName  *uint16
++	lpszClassName *uint16
++	hIconSm       uintptr
++}
++
++type point struct {
++	x int32
++	y int32
++}
++
++type msg struct {
++	hwnd    uintptr
++	message uint32
++	wParam  uintptr
++	lParam  uintptr
++	time    uint32
++	pt      point
++}
++
++// notifyIconDataW matches the 64-bit Windows Vista+ NOTIFYICONDATAW struct (976 bytes).
++type notifyIconDataW struct {
++	cbSize           uint32
++	hWnd             uintptr
++	uID              uint32
++	uFlags           uint32
++	uCallbackMessage uint32
++	hIcon            uintptr
++	szTip            [128]uint16
++	dwState          uint32
++	dwStateMask      uint32
++	szInfo           [256]uint16
++	uVersion         uint32
++	szInfoTitle      [64]uint16
++	dwInfoFlags      uint32
++	guidItem         [16]byte
++	hBalloonIcon     uintptr
++}
++
++// Tray manages a Windows notification area icon on a dedicated OS thread.
++type Tray struct {
++	mu             sync.RWMutex
++	state          State
++	cb             Callbacks
++	iconPNG        []byte
++	hwnd           uintptr
++	hIcon          uintptr
++	ownsIcon       bool
++	taskbarCreated uint32
++	readyCh        chan struct{}
++	readyOnce      sync.Once
++	doneCh         chan struct{}
++	closeOnce      sync.Once
++}
++
++var (
++	activeTrayMu sync.Mutex
++	activeTrays  = map[uintptr]*Tray{}
++	wndProcPtr   = syscall.NewCallback(trayWndProc)
++)
++
++func Start(iconPNG []byte, initial State, cb Callbacks) *Tray {
++	t := &Tray{
++		state:   initial,
++		cb:      cb,
++		iconPNG: iconPNG,
++		readyCh: make(chan struct{}),
++		doneCh:  make(chan struct{}),
++	}
++	go t.runLoop()
++	<-t.readyCh
++	return t
++}
++
++func (t *Tray) SetState(st State) {
++	t.mu.Lock()
++	t.state = st
++	hwnd := t.hwnd
++	t.mu.Unlock()
++	if hwnd != 0 {
++		procPostMessageW.Call(hwnd, wmUpdateTray, 0, 0)
++	}
++}
++
++func (t *Tray) Close() {
++	t.closeOnce.Do(func() {
++		t.mu.RLock()
++		hwnd := t.hwnd
++		t.mu.RUnlock()
++		if hwnd != 0 {
++			procPostMessageW.Call(hwnd, wmQuitTray, 0, 0)
++		}
++		<-t.doneCh
++	})
++}
++
++func (t *Tray) runLoop() {
++	runtime.LockOSThread()
++	defer runtime.UnlockOSThread()
++	defer close(t.doneCh)
++
++	hInst, _, _ := procGetModuleHandleW.Call(0)
++	className, _ := windows.UTF16PtrFromString("AntigravityRemoteTrayWnd")
++	winTitle, _ := windows.UTF16PtrFromString("Antigravity Remote")
++
++	hIcon, owns := loadTrayIcon(t.iconPNG)
++	t.hIcon = hIcon
++	t.ownsIcon = owns
++
++	wc := wndClassExW{
++		cbSize:        uint32(unsafe.Sizeof(wndClassExW{})),
++		lpfnWndProc:   wndProcPtr,
++		hInstance:     hInst,
++		hIcon:         hIcon,
++		lpszClassName: className,
++		hIconSm:       hIcon,
++	}
++	procRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc)))
++
++	tbMsgName, _ := windows.UTF16PtrFromString("TaskbarCreated")
++	tbMsg, _, _ := procRegisterWindowMessageW.Call(uintptr(unsafe.Pointer(tbMsgName)))
++	t.taskbarCreated = uint32(tbMsg)
++
++	hwnd, _, _ := procCreateWindowExW.Call(
++		0,
++		uintptr(unsafe.Pointer(className)),
++		uintptr(unsafe.Pointer(winTitle)),
++		0,
++		0, 0, 0, 0,
++		0, // Top-level hidden window receives WM_POWERBROADCAST & TaskbarCreated
++		0,
++		hInst,
++		0,
++	)
++	if hwnd == 0 {
++		t.readyOnce.Do(func() { close(t.readyCh) })
++		return
++	}
++
++	activeTrayMu.Lock()
++	activeTrays[hwnd] = t
++	activeTrayMu.Unlock()
++
++	t.mu.Lock()
++	t.hwnd = hwnd
++	t.mu.Unlock()
++
++	t.notifyIcon(nimAdd)
++	t.readyOnce.Do(func() { close(t.readyCh) })
++
++	var m msg
++	for {
++		ret, _, _ := procGetMessageW.Call(uintptr(unsafe.Pointer(&m)), 0, 0, 0)
++		if int32(ret) <= 0 {
++			break
++		}
++		procTranslateMessage.Call(uintptr(unsafe.Pointer(&m)))
++		procDispatchMessageW.Call(uintptr(unsafe.Pointer(&m)))
++	}
++
++	t.notifyIcon(nimDelete)
++
++	activeTrayMu.Lock()
++	delete(activeTrays, hwnd)
++	activeTrayMu.Unlock()
++
++	if t.ownsIcon && t.hIcon != 0 {
++		procDestroyIcon.Call(t.hIcon)
++	}
++}
++
++func loadTrayIcon(png []byte) (uintptr, bool) {
++	if len(png) > 0 {
++		hIcon, _, _ := procCreateIconFromResourceEx.Call(
++			uintptr(unsafe.Pointer(&png[0])),
++			uintptr(len(png)),
++			1,
++			0x00030000,
++			32,
++			32,
++			0,
++		)
++		if hIcon != 0 {
++			return hIcon, true
++		}
++	}
++	hDefault, _, _ := procLoadIconW.Call(0, uintptr(idiApplication))
++	return hDefault, false
++}
++
++func (t *Tray) notifyIcon(action uint32) {
++	t.mu.RLock()
++	hwnd := t.hwnd
++	st := t.state
++	t.mu.RUnlock()
++	if hwnd == 0 {
++		return
++	}
++
++	var nid notifyIconDataW
++	nid.cbSize = uint32(unsafe.Sizeof(nid))
++	nid.hWnd = hwnd
++	nid.uID = 1
++	nid.uFlags = nifMessage | nifIcon | nifTip
++	nid.uCallbackMessage = wmTrayCallback
++	nid.hIcon = t.hIcon
++
++	tip := st.Tooltip
++	if tip == "" {
++		tip = formatStatusLabel(st)
++	}
++	writeUTF16Fixed(nid.szTip[:], tip)
++	procShellNotifyIconW.Call(uintptr(action), uintptr(unsafe.Pointer(&nid)))
++}
++
++func formatStatusLabel(st State) string {
++	switch {
++	case !st.LoggedIn:
++		return "Antigravity Remote - 未登录账号"
++	case st.Paused:
++		return fmt.Sprintf("Antigravity Remote - 已暂停 (%s)", st.Username)
++	case st.Connected:
++		return fmt.Sprintf("Antigravity Remote - 已连接 (%s)", st.Username)
++	default:
++		return fmt.Sprintf("Antigravity Remote - 连接中 (%s)", st.Username)
++	}
++}
++
++func writeUTF16Fixed(dst []uint16, s string) {
++	u16, err := windows.UTF16FromString(s)
++	if err != nil || len(dst) == 0 {
++		return
++	}
++	n := len(u16)
++	if n > len(dst) {
++		n = len(dst)
++	}
++	copy(dst[:n], u16[:n])
++	dst[len(dst)-1] = 0
++}
++
++func trayWndProc(hwnd uintptr, uMsg uint32, wParam, lParam uintptr) uintptr {
++	activeTrayMu.Lock()
++	t := activeTrays[hwnd]
++	activeTrayMu.Unlock()
++
++	if t != nil {
++		if t.taskbarCreated != 0 && uMsg == t.taskbarCreated {
++			t.notifyIcon(nimAdd)
++			return 0
++		}
++		switch uMsg {
++		case wmTrayCallback:
++			switch uint32(lParam) {
++			case wmLButtonDblClk:
++				if t.cb.OnOpenPanel != nil {
++					go t.cb.OnOpenPanel()
++				}
++			case wmRButtonUp:
++				t.showContextMenu()
++			}
++			return 0
++		case wmUpdateTray:
++			t.notifyIcon(nimModify)
++			return 0
++		case wmQuitTray, wmClose:
++			procDestroyWindow.Call(hwnd)
++			return 0
++		case wmDestroy:
++			procPostQuitMessage.Call(0)
++			return 0
++		case wmPowerBroadcast:
++			if wParam == pbtAPMResumeAutomatic || wParam == pbtAPMResumeSuspend {
++				if t.cb.OnWakeFromSleep != nil {
++					go t.cb.OnWakeFromSleep()
++				}
++			}
++			return 1
++		}
++	}
++
++	ret, _, _ := procDefWindowProcW.Call(hwnd, uintptr(uMsg), wParam, lParam)
++	return ret
++}
++
++func (t *Tray) showContextMenu() {
++	t.mu.RLock()
++	hwnd := t.hwnd
++	st := t.state
++	t.mu.RUnlock()
++	if hwnd == 0 {
++		return
++	}
++
++	hMenu, _, _ := procCreatePopupMenu.Call()
++	if hMenu == 0 {
++		return
++	}
++	defer procDestroyMenu.Call(hMenu)
++
++	appendMenu := func(flags uint32, id uintptr, label string) {
++		var ptr *uint16
++		if label != "" {
++			ptr, _ = windows.UTF16PtrFromString(label)
++		}
++		procAppendMenuW.Call(hMenu, uintptr(flags), id, uintptr(unsafe.Pointer(ptr)))
++	}
++
++	appendMenu(mfString|mfGrayed, 1001, formatStatusLabel(st))
++	appendMenu(mfSeparator, 0, "")
++	appendMenu(mfString, menuCmdOpen, "打开账号与控制面板")
++
++	pauseLabel := "暂停远程连接"
++	if st.Paused {
++		pauseLabel = "恢复远程连接"
++	}
++	pauseFlags := uint32(mfString)
++	if !st.LoggedIn {
++		pauseFlags |= mfGrayed
++	}
++	appendMenu(pauseFlags, menuCmdPause, pauseLabel)
++
++	autoFlags := uint32(mfString)
++	if st.AutoStart {
++		autoFlags |= mfChecked
++	}
++	appendMenu(autoFlags, menuCmdAutoStart, "开机自动启动")
++	appendMenu(mfSeparator, 0, "")
++	appendMenu(mfString, menuCmdQuit, "退出 Antigravity Remote")
++
++	var pt point
++	procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
++	procSetForegroundWindow.Call(hwnd)
++
++	cmd, _, _ := procTrackPopupMenu.Call(
++		hMenu,
++		tpmLeftAlign|tpmBottomAlign|tpmReturnCmd,
++		uintptr(pt.x),
++		uintptr(pt.y),
++		0,
++		hwnd,
++		0,
++	)
++	procPostMessageW.Call(hwnd, wmNull, 0, 0)
++
++	switch cmd {
++	case menuCmdOpen:
++		if t.cb.OnOpenPanel != nil {
++			go t.cb.OnOpenPanel()
++		}
++	case menuCmdPause:
++		if t.cb.OnTogglePause != nil {
++			go t.cb.OnTogglePause()
++		}
++	case menuCmdAutoStart:
++		if t.cb.OnToggleAutoStart != nil {
++			go t.cb.OnToggleAutoStart()
++		}
++	case menuCmdQuit:
++		if t.cb.OnQuit != nil {
++			go t.cb.OnQuit()
++		}
++	}
++}
+diff --git a/internal/systray/tray_windows_test.go b/internal/systray/tray_windows_test.go
+new file mode 100644
+index 0000000..2ecaf7d
+--- /dev/null
++++ b/internal/systray/tray_windows_test.go
+@@ -0,0 +1,30 @@
++//go:build windows
++
++package systray
++
++import (
++	"runtime"
++	"testing"
++	"unsafe"
++
++	"github.com/AFSlayer/antigravity-server/internal/assets"
++)
++
++func TestNotifyIconDataStructSizeAndIconDecode(t *testing.T) {
++	if runtime.GOARCH == "amd64" {
++		if got := unsafe.Sizeof(notifyIconDataW{}); got != 976 {
++			t.Fatalf("notifyIconDataW size = %d, want 976 on amd64", got)
++		}
++	}
++	pngBytes := assets.IconPNG()
++	if len(pngBytes) == 0 {
++		t.Fatal("expected embedded IconPNG bytes")
++	}
++	hIcon, owns := loadTrayIcon(pngBytes)
++	if hIcon == 0 {
++		t.Fatal("loadTrayIcon returned 0")
++	}
++	if owns {
++		procDestroyIcon.Call(hIcon)
++	}
++}
+diff --git a/internal/systray/types.go b/internal/systray/types.go
+new file mode 100644
+index 0000000..56b45ad
+--- /dev/null
++++ b/internal/systray/types.go
+@@ -0,0 +1,20 @@
++package systray
++
++// State drives the tray tooltip and context menu labels.
++type State struct {
++	LoggedIn  bool
++	Username  string
++	Paused    bool
++	Connected bool
++	AutoStart bool
++	Tooltip   string
++}
++
++// Callbacks connects tray interactions to the application controller.
++type Callbacks struct {
++	OnOpenPanel       func()
++	OnTogglePause     func()
++	OnToggleAutoStart func()
++	OnWakeFromSleep   func()
++	OnQuit            func()
++}
+diff --git a/internal/ui/pc_panel.go b/internal/ui/pc_panel.go
+new file mode 100644
+index 0000000..4b25cb1
+--- /dev/null
++++ b/internal/ui/pc_panel.go
+@@ -0,0 +1,280 @@
++package ui
++
++import (
++	"encoding/json"
++	"html/template"
++	"io"
++	"net/http"
++
++	"github.com/AFSlayer/antigravity-server/internal/assets"
++	"github.com/AFSlayer/antigravity-server/internal/patches"
++)
++
++// PCStatusSnapshot describes the live PC client state shown on the loopback panel.
++type PCStatusSnapshot struct {
++	LoggedIn      bool       `json:"loggedIn"`
++	ServerAddr    string     `json:"serverAddr"`
++	Username      string     `json:"username"`
++	DeviceID      string     `json:"deviceId"`
++	DeviceName    string     `json:"deviceName"`
++	AssignedIP    string     `json:"assignedIP"`
++	TunnelState   string     `json:"tunnelState"`
++	LSState       string     `json:"lsState"`
++	LSPort        int        `json:"lsPort"`
++	Paused        bool       `json:"paused"`
++	AutoStart     bool       `json:"autoStart"`
++	WorkspaceRoot string     `json:"workspaceRoot"`
++	LastError     string     `json:"lastError,omitempty"`
++	Patches       []PatchRow `json:"patches,omitempty"`
++	PatchWarning  string     `json:"patchWarning,omitempty"`
++	Devices       []PCDevice `json:"devices,omitempty"`
++}
++
++// PCDevice summarizes one device enrolled under the same account.
++type PCDevice struct {
++	ID         string `json:"id"`
++	DeviceType string `json:"deviceType"`
++	DeviceName string `json:"deviceName"`
++	AssignedIP string `json:"assignedIP"`
++	Online     bool   `json:"online"`
++	IsSelf     bool   `json:"isSelf"`
++}
++
++// PCLoginRequest carries the form submitted by the loopback login card.
++type PCLoginRequest struct {
++	ServerAddr string `json:"serverAddr"`
++	Username   string `json:"username"`
++	Password   string `json:"password"`
++	AutoStart  *bool  `json:"autoStart,omitempty"`
++}
++
++// PCPanelOptions wires the loopback PC account & status console to the runner.
++type PCPanelOptions struct {
++	Version      string
++	LocalPort    int
++	Status       func() PCStatusSnapshot
++	Login        func(req PCLoginRequest) (PCStatusSnapshot, error)
++	Logout       func() (PCStatusSnapshot, error)
++	SetPaused    func(paused bool) (PCStatusSnapshot, error)
++	SetAutoStart func(enabled bool) (PCStatusSnapshot, error)
++	SetWorkspace func(path string) (PCStatusSnapshot, error)
++	RevokeDevice func(deviceID string) (PCStatusSnapshot, error)
++	Shutdown     func()
++}
++
++// PCPanel serves the loopback-only Windows PC account & status console.
++type PCPanel struct {
++	opts PCPanelOptions
++}
++
++func NewPCPanel(opts PCPanelOptions) *PCPanel {
++	return &PCPanel{opts: opts}
++}
++
++// PatchRowsFromReport converts a patches.Report into display rows for PCStatusSnapshot.
++func PatchRowsFromReport(report patches.Report) ([]PatchRow, string) {
++	return patchRows(report), patchWarning(report)
++}
++
++func (p *PCPanel) Handler() http.Handler {
++	mux := http.NewServeMux()
++	for _, path := range assets.Paths() {
++		mux.Handle(path, assets.Handler())
++	}
++	mux.HandleFunc("/", p.page)
++	mux.HandleFunc("/api/pc/status", p.status)
++	mux.HandleFunc("/api/pc/login", p.login)
++	mux.HandleFunc("/api/pc/logout", p.logout)
++	mux.HandleFunc("/api/pc/pause", p.pause)
++	mux.HandleFunc("/api/pc/autostart", p.autostart)
++	mux.HandleFunc("/api/pc/workspace", p.workspace)
++	mux.HandleFunc("/api/pc/devices/revoke", p.revokeDevice)
++	mux.HandleFunc("/api/pc/shutdown", p.shutdown)
++
++	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		if !isAllowedLoopbackHost(r.Host, p.opts.LocalPort) {
++			http.Error(w, "forbidden", http.StatusForbidden)
++			return
++		}
++		mux.ServeHTTP(w, r)
++	})
++}
++
++func (p *PCPanel) page(w http.ResponseWriter, r *http.Request) {
++	if r.URL.Path != "/" {
++		http.NotFound(w, r)
++		return
++	}
++	var snap PCStatusSnapshot
++	if p.opts.Status != nil {
++		snap = p.opts.Status()
++	}
++	raw, _ := json.Marshal(snap)
++
++	w.Header().Set("Content-Type", "text/html; charset=utf-8")
++	w.Header().Set("Cache-Control", "no-store")
++	_ = tmpl.ExecuteTemplate(w, "pc_panel.html", map[string]any{
++		"Version":     p.opts.Version,
++		"InitialJSON": template.JS(raw),
++	})
++}
++
++func (p *PCPanel) status(w http.ResponseWriter, r *http.Request) {
++	if r.Method != http.MethodGet {
++		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
++		return
++	}
++	var snap PCStatusSnapshot
++	if p.opts.Status != nil {
++		snap = p.opts.Status()
++	}
++	writeJSON(w, http.StatusOK, snap)
++}
++
++func (p *PCPanel) login(w http.ResponseWriter, r *http.Request) {
++	if !isPost(w, r) {
++		return
++	}
++	var req PCLoginRequest
++	if !decodePCJSON(w, r, &req) {
++		return
++	}
++	if p.opts.Login == nil {
++		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "login handler unavailable"})
++		return
++	}
++	snap, err := p.opts.Login(req)
++	if err != nil {
++		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
++		return
++	}
++	writeJSON(w, http.StatusOK, snap)
++}
++
++func (p *PCPanel) logout(w http.ResponseWriter, r *http.Request) {
++	if !isPost(w, r) {
++		return
++	}
++	if p.opts.Logout == nil {
++		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "logout handler unavailable"})
++		return
++	}
++	snap, err := p.opts.Logout()
++	if err != nil {
++		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
++		return
++	}
++	writeJSON(w, http.StatusOK, snap)
++}
++
++func (p *PCPanel) pause(w http.ResponseWriter, r *http.Request) {
++	if !isPost(w, r) {
++		return
++	}
++	var req struct {
++		Paused bool `json:"paused"`
++	}
++	if !decodePCJSON(w, r, &req) {
++		return
++	}
++	if p.opts.SetPaused == nil {
++		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "pause handler unavailable"})
++		return
++	}
++	snap, err := p.opts.SetPaused(req.Paused)
++	if err != nil {
++		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
++		return
++	}
++	writeJSON(w, http.StatusOK, snap)
++}
++
++func (p *PCPanel) autostart(w http.ResponseWriter, r *http.Request) {
++	if !isPost(w, r) {
++		return
++	}
++	var req struct {
++		Enabled bool `json:"enabled"`
++	}
++	if !decodePCJSON(w, r, &req) {
++		return
++	}
++	if p.opts.SetAutoStart == nil {
++		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "autostart handler unavailable"})
++		return
++	}
++	snap, err := p.opts.SetAutoStart(req.Enabled)
++	if err != nil {
++		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
++		return
++	}
++	writeJSON(w, http.StatusOK, snap)
++}
++
++func (p *PCPanel) workspace(w http.ResponseWriter, r *http.Request) {
++	if !isPost(w, r) {
++		return
++	}
++	var req struct {
++		WorkspaceRoot string `json:"workspaceRoot"`
++	}
++	if !decodePCJSON(w, r, &req) {
++		return
++	}
++	if p.opts.SetWorkspace == nil {
++		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "workspace handler unavailable"})
++		return
++	}
++	snap, err := p.opts.SetWorkspace(req.WorkspaceRoot)
++	if err != nil {
++		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
++		return
++	}
++	writeJSON(w, http.StatusOK, snap)
++}
++
++func (p *PCPanel) revokeDevice(w http.ResponseWriter, r *http.Request) {
++	if !isPost(w, r) {
++		return
++	}
++	var req struct {
++		DeviceID string `json:"deviceId"`
++	}
++	if !decodePCJSON(w, r, &req) {
++		return
++	}
++	if p.opts.RevokeDevice == nil {
++		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "revoke handler unavailable"})
++		return
++	}
++	snap, err := p.opts.RevokeDevice(req.DeviceID)
++	if err != nil {
++		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
++		return
++	}
++	writeJSON(w, http.StatusOK, snap)
++}
++
++func (p *PCPanel) shutdown(w http.ResponseWriter, r *http.Request) {
++	if !isPost(w, r) {
++		return
++	}
++	writeJSON(w, http.StatusOK, map[string]any{"success": true})
++	if p.opts.Shutdown != nil {
++		go p.opts.Shutdown()
++	}
++}
++
++func decodePCJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
++	defer r.Body.Close()
++	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 8192))
++	if err != nil {
++		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid request body"})
++		return false
++	}
++	if err := json.Unmarshal(raw, dst); err != nil {
++		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid JSON payload"})
++		return false
++	}
++	return true
++}
+diff --git a/internal/ui/pc_panel_test.go b/internal/ui/pc_panel_test.go
+new file mode 100644
+index 0000000..3520ddb
+--- /dev/null
++++ b/internal/ui/pc_panel_test.go
+@@ -0,0 +1,70 @@
++package ui
++
++import (
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++)
++
++func TestPCPanelGuardsAndEndpoints(t *testing.T) {
++	panel := NewPCPanel(PCPanelOptions{
++		Version:   "3.0.0",
++		LocalPort: 54321,
++		Status: func() PCStatusSnapshot {
++			return PCStatusSnapshot{LoggedIn: false, ServerAddr: "47.118.28.43:51821"}
++		},
++		Login: func(req PCLoginRequest) (PCStatusSnapshot, error) {
++			if req.AutoStart == nil || !*req.AutoStart {
++				t.Fatalf("expected req.AutoStart = true, got %v", req.AutoStart)
++			}
++			return PCStatusSnapshot{LoggedIn: true, Username: req.Username, AssignedIP: "10.8.0.10", AutoStart: true}, nil
++		},
++	}).Handler()
++
++	// Reject non-loopback host (DNS rebinding guard)
++	badHostReq := httptest.NewRequest(http.MethodGet, "/", nil)
++	badHostReq.Host = "evil.example.com:54321"
++	badHostRec := httptest.NewRecorder()
++	panel.ServeHTTP(badHostRec, badHostReq)
++	if badHostRec.Code != http.StatusForbidden {
++		t.Fatalf("evil host status = %d, want 403", badHostRec.Code)
++	}
++
++	// Reject cross-site POST
++	crossSiteReq := httptest.NewRequest(http.MethodPost, "/api/pc/login", strings.NewReader(`{}`))
++	crossSiteReq.Host = "127.0.0.1:54321"
++	crossSiteReq.Header.Set("Sec-Fetch-Site", "cross-site")
++	crossSiteRec := httptest.NewRecorder()
++	panel.ServeHTTP(crossSiteRec, crossSiteReq)
++	if crossSiteRec.Code != http.StatusForbidden {
++		t.Fatalf("cross-site POST = %d, want 403", crossSiteRec.Code)
++	}
++
++	// Render panel HTML
++	pageReq := httptest.NewRequest(http.MethodGet, "/", nil)
++	pageReq.Host = "127.0.0.1:54321"
++	pageRec := httptest.NewRecorder()
++	panel.ServeHTTP(pageRec, pageReq)
++	pageBody := pageRec.Body.String()
++	if pageRec.Code != http.StatusOK || !strings.Contains(pageBody, "账号登录与一键组网") {
++		t.Fatalf("GET / = %d, missing expected login card", pageRec.Code)
++	}
++	if !strings.Contains(pageBody, `id="login-autostart"`) || !strings.Contains(pageBody, "开机自动启动") {
++		t.Fatalf("GET / missing login-autostart checkbox")
++	}
++	if strings.Contains(pageBody, "高级选项（设备名称与工作区目录）") {
++		t.Fatalf("GET / unexpectedly still renders legacy advanced options details")
++	}
++
++	// Valid loopback login POST
++	loginReq := httptest.NewRequest(http.MethodPost, "/api/pc/login", strings.NewReader(`{"serverAddr":"47.118.28.43:51821","username":"alice","password":"secret-password","autoStart":true}`))
++	loginReq.Host = "127.0.0.1:54321"
++	loginReq.Header.Set("Origin", "http://127.0.0.1:54321")
++	loginReq.Header.Set("Sec-Fetch-Site", "same-origin")
++	loginRec := httptest.NewRecorder()
++	panel.ServeHTTP(loginRec, loginReq)
++	if loginRec.Code != http.StatusOK || !strings.Contains(loginRec.Body.String(), `"assignedIP":"10.8.0.10"`) {
++		t.Fatalf("POST /api/pc/login = %d %s", loginRec.Code, loginRec.Body.String())
++	}
++}
+diff --git a/internal/ui/templates/pc_panel.html b/internal/ui/templates/pc_panel.html
+new file mode 100644
+index 0000000..e2f8b84
+--- /dev/null
++++ b/internal/ui/templates/pc_panel.html
+@@ -0,0 +1,417 @@
++<!doctype html>
++<html lang="zh-CN">
++  <head>
++    <meta charset="utf-8" />
++    <meta name="viewport" content="width=device-width, initial-scale=1" />
++    <meta name="theme-color" content="#111113" />
++    <meta name="robots" content="noindex, nofollow" />
++    <link rel="icon" type="image/x-icon" href="/favicon.ico" />
++    <title>Antigravity Remote — 桌面端控制台</title>
++    <style>
++      *, *::before, *::after { box-sizing: border-box; margin: 0; }
++      body {
++        min-height: 100vh;
++        padding: 2rem 1.25rem 3rem;
++        background: radial-gradient(120% 60% at 50% -10%, #24242a 0%, transparent 55%), #111113;
++        color: #f4f4f5;
++        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
++        -webkit-font-smoothing: antialiased;
++      }
++      .wrap { width: 100%; max-width: 34rem; margin: 0 auto; display: grid; gap: 1rem; }
++      header { display: flex; align-items: center; gap: 0.75rem; margin-bottom: 0.25rem; }
++      header img { width: 2.5rem; height: 2.5rem; border-radius: 0.65rem; }
++      header h1 { font-size: 1.05rem; font-weight: 600; letter-spacing: -0.01em; }
++      header .meta { font-size: 0.75rem; color: #71717a; margin-top: 0.15rem; }
++      .badge {
++        margin-left: auto;
++        display: inline-flex; align-items: center; gap: 0.4rem;
++        padding: 0.3rem 0.65rem; border-radius: 999px;
++        font-size: 0.72rem; font-weight: 600;
++        border: 1px solid #3f3f46; background: #27272a; color: #a1a1aa;
++      }
++      .badge::before { content: ""; width: 0.42rem; height: 0.42rem; border-radius: 999px; background: currentColor; }
++      .badge.ok { background: rgb(34 197 94 / 0.12); border-color: rgb(34 197 94 / 0.35); color: #4ade80; }
++      .badge.warn { background: rgb(245 158 11 / 0.12); border-color: rgb(245 158 11 / 0.35); color: #fbbf24; }
++      .badge.err { background: rgb(248 113 113 / 0.12); border-color: rgb(248 113 113 / 0.35); color: #f87171; }
++      .card { background: #18181b; border: 1px solid #27272a; border-radius: 1rem; padding: 1.25rem; }
++      .card h2 { font-size: 0.78rem; font-weight: 600; letter-spacing: 0.04em; color: #a1a1aa; margin-bottom: 0.9rem; }
++      .subtitle { font-size: 0.82rem; color: #a1a1aa; line-height: 1.5; margin-bottom: 1rem; }
++      .field { display: grid; gap: 0.4rem; margin-bottom: 0.85rem; }
++      .field label { font-size: 0.8rem; color: #d4d4d8; font-weight: 500; }
++      input[type="text"], input[type="password"] {
++        width: 100%; padding: 0.65rem 0.8rem; border-radius: 0.55rem;
++        border: 1px solid #3f3f46; background: #111113; color: #f4f4f5;
++        font-size: 0.88rem; outline: none; transition: border-color 0.15s;
++      }
++      input:focus { border-color: #3b82f6; }
++      details { margin: 0.4rem 0 1rem; border-top: 1px solid #27272a; padding-top: 0.75rem; }
++      summary { cursor: pointer; font-size: 0.8rem; color: #a1a1aa; margin-bottom: 0.75rem; user-select: none; }
++      .check-row {
++        display: flex; align-items: center; gap: 0.55rem;
++        margin: 0.2rem 0 1rem; cursor: pointer; user-select: none;
++        font-size: 0.82rem; color: #d4d4d8;
++      }
++      .check-row input[type="checkbox"] {
++        width: 1rem; height: 1rem; margin: 0; accent-color: #3b82f6; cursor: pointer;
++      }
++      .btn {
++        border: 1px solid #3f3f46; background: #202024; color: #e4e4e7;
++        border-radius: 0.55rem; padding: 0.5rem 0.85rem; font-size: 0.8rem; font-weight: 500;
++        cursor: pointer; transition: background 0.15s, border-color 0.15s; white-space: nowrap;
++      }
++      .btn:hover:not(:disabled) { background: #27272b; border-color: #52525b; }
++      .btn:disabled { opacity: 0.55; cursor: not-allowed; }
++      .btn.primary { background: #3b82f6; border-color: #3b82f6; color: #fff; font-weight: 600; }
++      .btn.primary:hover:not(:disabled) { background: #2563eb; border-color: #2563eb; }
++      .btn.danger { border-color: rgb(248 113 113 / 0.35); color: #f87171; background: rgb(248 113 113 / 0.08); }
++      .btn.danger:hover:not(:disabled) { background: rgb(248 113 113 / 0.15); }
++      .btn.block { width: 100%; padding: 0.78rem; font-size: 0.9rem; }
++      .row { display: flex; align-items: center; gap: 0.75rem; padding: 0.65rem 0; border-top: 1px solid #232326; font-size: 0.85rem; }
++      .row:first-of-type { border-top: 0; padding-top: 0; }
++      .row .label { color: #a1a1aa; flex: 0 0 auto; }
++      .row .value { margin-left: auto; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.82rem; color: #e4e4e7; text-align: right; word-break: break-all; }
++      .actions { display: flex; flex-wrap: wrap; gap: 0.5rem; margin-top: 0.9rem; }
++      .actions .btn { flex: 1 1 auto; }
++      .errbox {
++        display: none; margin-bottom: 0.85rem; padding: 0.7rem 0.85rem; border-radius: 0.55rem;
++        background: rgb(248 113 113 / 0.1); border: 1px solid rgb(248 113 113 / 0.3);
++        color: #fca5a5; font-size: 0.8rem; line-height: 1.45;
++      }
++      .errbox.show { display: block; }
++      .dev-item { display: flex; align-items: center; gap: 0.75rem; padding: 0.65rem 0; border-top: 1px solid #232326; }
++      .dev-item:first-of-type { border-top: 0; padding-top: 0; }
++      .dev-main { flex: 1 1 auto; min-width: 0; }
++      .dev-name { font-size: 0.86rem; font-weight: 500; color: #f4f4f5; }
++      .dev-meta { font-size: 0.75rem; color: #71717a; margin-top: 0.15rem; font-family: ui-monospace, Menlo, monospace; }
++      .inline-form { display: flex; gap: 0.5rem; }
++      .inline-form input { flex: 1 1 auto; }
++      .patch { display: flex; gap: 0.55rem; padding: 0.35rem 0; font-size: 0.78rem; color: #d4d4d8; }
++      .patch.ok .mark { color: #4ade80; }
++      .patch.off .mark { color: #71717a; }
++      .patch.bad .mark { color: #f87171; }
++      .hidden { display: none !important; }
++      #toast {
++        position: fixed; left: 50%; bottom: 1.5rem; transform: translate(-50%, 200%);
++        padding: 0.6rem 1rem; border-radius: 999px; background: #f4f4f5; color: #18181b;
++        font-size: 0.8rem; font-weight: 600; opacity: 0; visibility: hidden;
++        transition: transform 0.22s ease, opacity 0.2s ease;
++      }
++      #toast.show { transform: translate(-50%, 0); opacity: 1; visibility: visible; }
++    </style>
++  </head>
++  <body>
++    <div class="wrap">
++      <header>
++        <img src="/apple-touch-icon.png" alt="" />
++        <div>
++          <h1>Antigravity Remote</h1>
++          <div class="meta">独立桌面客户端 &middot; v{{ .Version }}</div>
++        </div>
++        <span class="badge" id="status-badge">初始化中</span>
++      </header>
++
++      <div id="global-err" class="errbox"></div>
++
++      <!-- 未登录视图 -->
++      <section class="card" id="login-card">
++        <h2>账号登录与一键组网</h2>
++        <p class="subtitle">登录由管理员分配的账号。本机将在内存中运行加密 WireGuard 隧道并绑定 Antigravity，无需安装虚拟网卡驱动或手动配置密钥。</p>
++        <form id="login-form">
++          <div class="field">
++            <label for="coord-server">中继服务器地址（ECS IP:端口）</label>
++            <input id="coord-server" type="text" placeholder="例如 47.118.28.43:51821" required />
++          </div>
++          <div class="field">
++            <label for="username">账号</label>
++            <input id="username" type="text" autocomplete="username" placeholder="输入账号名" required />
++          </div>
++          <div class="field">
++            <label for="password">密码</label>
++            <input id="password" type="password" autocomplete="current-password" placeholder="至少 8 位密码" required />
++          </div>
++          <label class="check-row" for="login-autostart">
++            <input id="login-autostart" type="checkbox" />
++            <span>开机自动启动</span>
++          </label>
++          <button class="btn primary block" id="login-btn" type="submit">登录并一键启动</button>
++        </form>
++      </section>
++
++      <!-- 已登录视图 -->
++      <div id="connected-view" class="hidden" style="display:grid;gap:1rem">
++        <section class="card">
++          <h2>连接状态</h2>
++          <div class="row"><span class="label">当前账号</span><span class="value" id="v-user">-</span></div>
++          <div class="row"><span class="label">本机名称</span><span class="value" id="v-devname">-</span></div>
++          <div class="row"><span class="label">内网虚拟 IP</span><span class="value" id="v-ip">-</span></div>
++          <div class="row"><span class="label">中继协调器</span><span class="value" id="v-server">-</span></div>
++          <div class="row"><span class="label">WireGuard 隧道</span><span class="value" id="v-tunnel">-</span></div>
++          <div class="row"><span class="label">Antigravity 桌面</span><span class="value" id="v-ls">-</span></div>
++          <div class="actions">
++            <button class="btn" id="btn-pause">暂停远程连接</button>
++            <button class="btn" id="btn-autostart">开机自动启动：关</button>
++            <button class="btn danger" id="btn-logout">退出登录</button>
++          </div>
++        </section>
++
++        <section class="card">
++          <h2>同账号在线与已登记设备</h2>
++          <div id="devices-list"><p class="subtitle" style="margin:0">正在加载设备列表…</p></div>
++        </section>
++
++        <section class="card">
++          <h2>工作区与高级设置</h2>
++          <div class="field">
++            <label for="ws-input">工作区根目录</label>
++            <div class="inline-form">
++              <input id="ws-input" type="text" placeholder="D:\Workspaces" />
++              <button class="btn" id="btn-save-ws" type="button">保存</button>
++            </div>
++          </div>
++          <details id="patches-details" style="margin-bottom:0.75rem">
++            <summary>移动端 Web 补丁状态 (<span id="patch-summary">等待首次访问</span>)</summary>
++            <div id="patches-list"></div>
++          </details>
++          <button class="btn danger block" id="btn-shutdown" type="button">彻底退出程序</button>
++        </section>
++      </div>
++    </div>
++
++    <div id="toast"></div>
++    <script id="init-state" type="application/json">{{ .InitialJSON }}</script>
++    <script>
++      const badgeEl = document.getElementById("status-badge");
++      const errEl = document.getElementById("global-err");
++      const loginCard = document.getElementById("login-card");
++      const connectedView = document.getElementById("connected-view");
++      const toastEl = document.getElementById("toast");
++      let toastTimer;
++      let autostartTouched = false;
++
++      document.getElementById("login-autostart").addEventListener("change", () => {
++        autostartTouched = true;
++      });
++
++      function toast(msg) {
++        toastEl.textContent = msg;
++        toastEl.classList.add("show");
++        clearTimeout(toastTimer);
++        toastTimer = setTimeout(() => toastEl.classList.remove("show"), 2000);
++      }
++
++      function showError(msg) {
++        if (!msg) { errEl.classList.remove("show"); errEl.textContent = ""; return; }
++        errEl.textContent = msg;
++        errEl.classList.add("show");
++      }
++
++      async function postJSON(url, payload) {
++        const res = await fetch(url, {
++          method: "POST",
++          headers: { "Content-Type": "application/json" },
++          body: JSON.stringify(payload || {})
++        });
++        const data = await res.json().catch(() => ({}));
++        if (!res.ok) throw new Error(data.error || ("HTTP " + res.status));
++        return data;
++      }
++
++      function render(st) {
++        if (!st) return;
++        showError(st.lastError || "");
++
++        if (!st.loggedIn) {
++          badgeEl.className = "badge";
++          badgeEl.textContent = "未登录";
++          loginCard.classList.remove("hidden");
++          connectedView.classList.add("hidden");
++          if (st.serverAddr && !document.getElementById("coord-server").value) {
++            document.getElementById("coord-server").value = st.serverAddr;
++          }
++          if (!autostartTouched) {
++            document.getElementById("login-autostart").checked = Boolean(st.autoStart);
++          }
++          return;
++        }
++
++        autostartTouched = false;
++        loginCard.classList.add("hidden");
++        connectedView.classList.remove("hidden");
++
++        if (st.paused) {
++          badgeEl.className = "badge";
++          badgeEl.textContent = "已暂停";
++        } else if (st.tunnelState === "connected") {
++          badgeEl.className = "badge ok";
++          badgeEl.textContent = "已连接";
++        } else if (st.tunnelState === "error") {
++          badgeEl.className = "badge err";
++          badgeEl.textContent = "隧道异常";
++        } else {
++          badgeEl.className = "badge warn";
++          badgeEl.textContent = "连接中";
++        }
++
++        document.getElementById("v-user").textContent = st.username || "-";
++        document.getElementById("v-devname").textContent = st.deviceName || "-";
++        document.getElementById("v-ip").textContent = st.assignedIP ? (st.assignedIP + ":8765") : "-";
++        document.getElementById("v-server").textContent = st.serverAddr || "-";
++
++        const tunnelMap = { connected: "已打通（ECS 心跳正常）", connecting: "正在握手建连…", paused: "已手动暂停", stopped: "已停止", error: "连接异常，自动重连中" };
++        document.getElementById("v-tunnel").textContent = tunnelMap[st.tunnelState] || st.tunnelState || "-";
++
++        const lsText = st.lsState === "connected" ? ("已附着 (端口 " + st.lsPort + ")") : (st.paused ? "已暂停" : "等待 Antigravity 启动…");
++        document.getElementById("v-ls").textContent = lsText;
++
++        const pauseBtn = document.getElementById("btn-pause");
++        pauseBtn.textContent = st.paused ? "恢复远程连接" : "暂停远程连接";
++        pauseBtn.dataset.paused = st.paused ? "1" : "0";
++
++        const autoBtn = document.getElementById("btn-autostart");
++        autoBtn.textContent = st.autoStart ? "开机自动启动：开" : "开机自动启动：关";
++        autoBtn.dataset.enabled = st.autoStart ? "1" : "0";
++
++        const wsInput = document.getElementById("ws-input");
++        if (document.activeElement !== wsInput && st.workspaceRoot) {
++          wsInput.value = st.workspaceRoot;
++        }
++
++        const devList = document.getElementById("devices-list");
++        const devs = st.devices || [];
++        if (devs.length === 0) {
++          devList.innerHTML = '<p class="subtitle" style="margin:0">暂无设备记录</p>';
++        } else {
++          devList.innerHTML = "";
++          devs.forEach((d) => {
++            const row = document.createElement("div");
++            row.className = "dev-item";
++            const main = document.createElement("div");
++            main.className = "dev-main";
++            const title = document.createElement("div");
++            title.className = "dev-name";
++            const kind = d.deviceType === "pc" ? "桌面 PC" : (d.deviceType === "ios" ? "iPhone" : "Android");
++            title.textContent = d.deviceName + " (" + kind + (d.isSelf ? " · 本机" : "") + ")";
++            const meta = document.createElement("div");
++            meta.className = "dev-meta";
++            meta.textContent = d.assignedIP + " · " + (d.online ? "在线" : "离线");
++            main.appendChild(title);
++            main.appendChild(meta);
++            row.appendChild(main);
++            if (!d.isSelf) {
++              const btn = document.createElement("button");
++              btn.className = "btn danger";
++              btn.textContent = "移除";
++              btn.onclick = async () => {
++                if (!confirm("确定移除设备 " + d.deviceName + " 吗？移除后需重新登录。")) return;
++                try {
++                  const next = await postJSON("/api/pc/devices/revoke", { deviceId: d.id });
++                  render(next);
++                  toast("已移除设备");
++                } catch (e) { showError(e.message); }
++              };
++              row.appendChild(btn);
++            }
++            devList.appendChild(row);
++          });
++        }
++
++        const patches = st.patches || [];
++        document.getElementById("patch-summary").textContent = patches.length > 0 ? (patches.length + " 项") : "等待首次访问或预热";
++        const plist = document.getElementById("patches-list");
++        plist.innerHTML = "";
++        patches.forEach((p) => {
++          const item = document.createElement("div");
++          item.className = "patch " + p.Class;
++          const m = document.createElement("span");
++          m.className = "mark";
++          m.textContent = p.Mark;
++          const d = document.createElement("span");
++          d.textContent = p.Desc + " (" + p.ID + ")";
++          item.appendChild(m);
++          item.appendChild(d);
++          plist.appendChild(item);
++        });
++      }
++
++      document.getElementById("login-form").addEventListener("submit", async (e) => {
++        e.preventDefault();
++        const btn = document.getElementById("login-btn");
++        btn.disabled = true;
++        btn.textContent = "正在加密注册并启动隧道…";
++        showError("");
++        try {
++          const next = await postJSON("/api/pc/login", {
++            serverAddr: document.getElementById("coord-server").value.trim(),
++            username: document.getElementById("username").value.trim(),
++            password: document.getElementById("password").value,
++            autoStart: document.getElementById("login-autostart").checked
++          });
++          document.getElementById("password").value = "";
++          render(next);
++          toast("登录成功，隧道已启动");
++        } catch (err) {
++          showError(err.message);
++        } finally {
++          btn.disabled = false;
++          btn.textContent = "登录并一键启动";
++        }
++      });
++
++      document.getElementById("btn-pause").addEventListener("click", async (e) => {
++        const paused = e.target.dataset.paused === "1";
++        try {
++          const next = await postJSON("/api/pc/pause", { paused: !paused });
++          render(next);
++          toast(!paused ? "已暂停远程连接" : "正在恢复远程连接");
++        } catch (err) { showError(err.message); }
++      });
++
++      document.getElementById("btn-autostart").addEventListener("click", async (e) => {
++        const enabled = e.target.dataset.enabled === "1";
++        try {
++          const next = await postJSON("/api/pc/autostart", { enabled: !enabled });
++          render(next);
++          toast(!enabled ? "已开启开机自启" : "已关闭开机自启");
++        } catch (err) { showError(err.message); }
++      });
++
++      document.getElementById("btn-logout").addEventListener("click", async () => {
++        if (!confirm("退出当前账号将断开手机连接并清除本机凭据，确认退出？")) return;
++        try {
++          const next = await postJSON("/api/pc/logout", {});
++          render(next);
++          toast("已退出登录");
++        } catch (err) { showError(err.message); }
++      });
++
++      document.getElementById("btn-save-ws").addEventListener("click", async () => {
++        try {
++          const next = await postJSON("/api/pc/workspace", { workspaceRoot: document.getElementById("ws-input").value.trim() });
++          render(next);
++          toast("工作区目录已更新");
++        } catch (err) { showError(err.message); }
++      });
++
++      document.getElementById("btn-shutdown").addEventListener("click", async () => {
++        if (!confirm("彻底退出后手机将无法远程访问此电脑，确认退出？")) return;
++        try {
++          await postJSON("/api/pc/shutdown", {});
++          document.querySelector(".wrap").innerHTML = '<section class="card" style="text-align:center"><h1>程序已退出</h1><p class="subtitle" style="margin-top:0.6rem;margin-bottom:0">您可以关闭此浏览器标签页。</p></section>';
++        } catch (err) { showError(err.message); }
++      });
++
++      try {
++        const initial = JSON.parse(document.getElementById("init-state").textContent);
++        render(initial);
++      } catch {}
++
++      setInterval(async () => {
++        if (document.hidden) return;
++        try {
++          const res = await fetch("/api/pc/status");
++          if (res.ok) render(await res.json());
++        } catch {}
++      }, 4000);
++    </script>
++  </body>
++</html>
+diff --git a/internal/wgtunnel/bind_other.go b/internal/wgtunnel/bind_other.go
+new file mode 100644
+index 0000000..75c6726
+--- /dev/null
++++ b/internal/wgtunnel/bind_other.go
+@@ -0,0 +1,11 @@
++//go:build !windows
++
++package wgtunnel
++
++import (
++	"net"
++
++	"golang.zx2c4.com/wireguard/conn"
++)
++
++func bindPhysicalInterfaceIfNeeded(_ conn.Bind, _ net.IP) {}
+diff --git a/internal/wgtunnel/bind_windows.go b/internal/wgtunnel/bind_windows.go
+new file mode 100644
+index 0000000..3a50bdd
+--- /dev/null
++++ b/internal/wgtunnel/bind_windows.go
+@@ -0,0 +1,123 @@
++//go:build windows
++
++package wgtunnel
++
++import (
++	"net"
++	"strings"
++	"unsafe"
++
++	"golang.org/x/sys/windows"
++	"golang.zx2c4.com/wireguard/conn"
++)
++
++type socketBinder4 interface {
++	BindSocketToInterface4(interfaceIndex uint32, blackhole bool) error
++}
++
++var (
++	iphlpapiDLL            = windows.NewLazySystemDLL("iphlpapi.dll")
++	procGetBestInterfaceEx = iphlpapiDLL.NewProc("GetBestInterfaceEx")
++)
++
++func bindPhysicalInterfaceIfNeeded(b conn.Bind, endpointIP net.IP) {
++	if b == nil || endpointIP == nil || endpointIP.IsLoopback() {
++		return
++	}
++	ip4 := endpointIP.To4()
++	if ip4 == nil {
++		return
++	}
++
++	binder, ok := b.(socketBinder4)
++	if !ok {
++		return
++	}
++
++	bestIdx := bestInterfaceIndex4(ip4)
++	if bestIdx > 0 {
++		if iface, err := net.InterfaceByIndex(int(bestIdx)); err == nil && !isVirtualAdapterName(iface.Name) {
++			return
++		}
++	}
++
++	if physIdx := findPhysicalIPv4InterfaceIndex(); physIdx > 0 {
++		_ = binder.BindSocketToInterface4(physIdx, false)
++	}
++}
++
++func bestInterfaceIndex4(ip4 net.IP) uint32 {
++	var sa windows.RawSockaddrInet4
++	sa.Family = windows.AF_INET
++	copy(sa.Addr[:], ip4)
++	var idx uint32
++	ret, _, _ := procGetBestInterfaceEx.Call(uintptr(unsafe.Pointer(&sa)), uintptr(unsafe.Pointer(&idx)))
++	if ret != 0 {
++		return 0
++	}
++	return idx
++}
++
++func findPhysicalIPv4InterfaceIndex() uint32 {
++	ifaces, err := net.Interfaces()
++	if err != nil {
++		return 0
++	}
++
++	var fallback uint32
++	for _, iface := range ifaces {
++		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 || iface.Flags&net.FlagPointToPoint != 0 {
++			continue
++		}
++		if isVirtualAdapterName(iface.Name) {
++			continue
++		}
++		if !ifaceHasRealIPv4(iface) {
++			continue
++		}
++		lower := strings.ToLower(iface.Name)
++		if strings.Contains(lower, "ethernet") || strings.Contains(lower, "wi-fi") || strings.Contains(lower, "wlan") || strings.Contains(lower, "以太网") {
++			return uint32(iface.Index)
++		}
++		if fallback == 0 {
++			fallback = uint32(iface.Index)
++		}
++	}
++	return fallback
++}
++
++func ifaceHasRealIPv4(iface net.Interface) bool {
++	addrs, err := iface.Addrs()
++	if err != nil {
++		return false
++	}
++	for _, addr := range addrs {
++		ipNet, ok := addr.(*net.IPNet)
++		if !ok {
++			continue
++		}
++		ip4 := ipNet.IP.To4()
++		if ip4 == nil || ip4.IsLoopback() || ip4.IsLinkLocalUnicast() {
++			continue
++		}
++		// Skip Clash/Mihomo fake-ip pool (198.18.0.0/15)
++		if ip4[0] == 198 && (ip4[1] == 18 || ip4[1] == 19) {
++			continue
++		}
++		return true
++	}
++	return false
++}
++
++func isVirtualAdapterName(name string) bool {
++	lower := strings.ToLower(name)
++	for _, kw := range []string{
++		"clash", "mihomo", "meta", "sing-box", "wintun", "wireguard",
++		"tailscale", "utun", "tun", "tap", "loopback", "vethernet", "vmware", "virtualbox",
++	} {
++		if strings.Contains(lower, kw) {
++			return true
++		}
++	}
++	return false
++}
+diff --git a/internal/wgtunnel/e2e_test.go b/internal/wgtunnel/e2e_test.go
+new file mode 100644
+index 0000000..ec20ae1
+--- /dev/null
++++ b/internal/wgtunnel/e2e_test.go
+@@ -0,0 +1,384 @@
++package wgtunnel_test
++
++import (
++	"context"
++	"crypto/ecdsa"
++	"crypto/elliptic"
++	"crypto/hmac"
++	"crypto/rand"
++	"crypto/sha256"
++	"crypto/tls"
++	"crypto/x509"
++	"crypto/x509/pkix"
++	"encoding/base64"
++	"encoding/hex"
++	"encoding/json"
++	"encoding/pem"
++	"fmt"
++	"io"
++	"math/big"
++	"net"
++	"net/http"
++	"net/http/cookiejar"
++	"net/http/httputil"
++	"net/netip"
++	"net/url"
++	"strings"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/coder/websocket"
++	"golang.zx2c4.com/wireguard/conn"
++	"golang.zx2c4.com/wireguard/device"
++	"golang.zx2c4.com/wireguard/tun/netstack"
++
++	"github.com/AFSlayer/antigravity-server/internal/auth"
++	"github.com/AFSlayer/antigravity-server/internal/coordclient"
++	"github.com/AFSlayer/antigravity-server/internal/wgtunnel"
++)
++
++func keyBase64ToHex(t *testing.T, b64 string) string {
++	t.Helper()
++	raw, err := base64.StdEncoding.DecodeString(b64)
++	if err != nil {
++		t.Fatal(err)
++	}
++	return hex.EncodeToString(raw)
++}
++
++func freeUDPPort(t *testing.T) int {
++	t.Helper()
++	pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	port := pc.LocalAddr().(*net.UDPAddr).Port
++	_ = pc.Close()
++	return port
++}
++
++func genRelayPKI(t *testing.T) (rootPEM string, cert tls.Certificate) {
++	t.Helper()
++	caKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
++	caTmpl := &x509.Certificate{
++		SerialNumber:          big.NewInt(1),
++		Subject:               pkix.Name{CommonName: "E2E Root CA"},
++		NotBefore:             time.Now().Add(-time.Hour),
++		NotAfter:              time.Now().Add(24 * time.Hour),
++		KeyUsage:              x509.KeyUsageCertSign,
++		BasicConstraintsValid: true,
++		IsCA:                  true,
++	}
++	caDER, _ := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
++	caCert, _ := x509.ParseCertificate(caDER)
++
++	leafKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
++	leafTmpl := &x509.Certificate{
++		SerialNumber: big.NewInt(2),
++		Subject:      pkix.Name{CommonName: "E2E Hub"},
++		NotBefore:    time.Now().Add(-time.Hour),
++		NotAfter:     time.Now().Add(24 * time.Hour),
++		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
++		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
++		IPAddresses:  []net.IP{net.ParseIP("10.8.0.1")},
++	}
++	leafDER, _ := x509.CreateCertificate(rand.Reader, leafTmpl, caCert, &leafKey.PublicKey, caKey)
++	keyDER, _ := x509.MarshalECPrivateKey(leafKey)
++	pair, err := tls.X509KeyPair(
++		pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leafDER}),
++		pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}),
++	)
++	if err != nil {
++		t.Fatal(err)
++	}
++	return string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER})), pair
++}
++
++func signTestSSOTicket(t *testing.T, e2eKeyHex, user, phoneID, targetPCID string) string {
++	t.Helper()
++	key, err := hex.DecodeString(e2eKeyHex)
++	if err != nil {
++		t.Fatal(err)
++	}
++	var nonce [16]byte
++	_, _ = rand.Read(nonce[:])
++	now := time.Now().Unix()
++	raw, _ := json.Marshal(map[string]any{
++		"v":   3,
++		"u":   user,
++		"d":   phoneID,
++		"t":   targetPCID,
++		"iat": now,
++		"exp": now + 90,
++		"n":   hex.EncodeToString(nonce[:]),
++	})
++	payloadB64 := base64.RawURLEncoding.EncodeToString(raw)
++	mac := hmac.New(sha256.New, key)
++	_, _ = mac.Write([]byte("agy-sso-v3:" + payloadB64))
++	return payloadB64 + "." + base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
++}
++
++func TestEndToEndPhoneECSPCWireGuardSSOAndMultiPC(t *testing.T) {
++	hubPriv, hubPub, err := wgtunnel.GenerateWGKeyPair()
++	if err != nil {
++		t.Fatal(err)
++	}
++	hubPort := freeUDPPort(t)
++	hubEndpoint := fmt.Sprintf("127.0.0.1:%d", hubPort)
++	rootPEM, hubCert := genRelayPKI(t)
++
++	hubTun, hubNet, err := netstack.CreateNetTUN([]netip.Addr{netip.MustParseAddr("10.8.0.1")}, nil, 1280)
++	if err != nil {
++		t.Fatal(err)
++	}
++	hubDev := device.NewDevice(hubTun, conn.NewDefaultBind(), device.NewLogger(device.LogLevelError, "[hub] "))
++	t.Cleanup(func() { hubDev.Close() })
++
++	if err := hubDev.IpcSet(fmt.Sprintf("private_key=%s\nlisten_port=%d\n", keyBase64ToHex(t, hubPriv), hubPort)); err != nil {
++		t.Fatal(err)
++	}
++	if err := hubDev.Up(); err != nil {
++		t.Fatal(err)
++	}
++
++	_, _, e2eKeyHex, err := coordclient.DeriveClientKeys("Alice", "correct-horse-battery")
++	if err != nil {
++		t.Fatal(err)
++	}
++	_, _, wrongE2EKeyHex, _ := coordclient.DeriveClientKeys("Alice", "wrong-password-123")
++
++	// Bring up PC-1 and PC-2 with real userspace WireGuard netstack listeners
++	phonePriv, phonePub, _ := wgtunnel.GenerateWGKeyPair()
++
++	startPCWithKnownKey := func(label, pcID, pcIP, privB64, pubB64 string) *wgtunnel.Tunnel {
++		if err := hubDev.IpcSet(fmt.Sprintf("public_key=%s\nallowed_ip=%s/32\n", keyBase64ToHex(t, pubB64), pcIP)); err != nil {
++			t.Fatal(err)
++		}
++		tun, err := wgtunnel.Start(wgtunnel.Config{
++			Endpoint:         hubEndpoint,
++			ClientPrivateKey: privB64,
++			ServerPublicKey:  hubPub,
++			ClientAddress:    pcIP,
++			AllowedIP:        "10.8.0.1/32",
++			MTU:              1280,
++		})
++		if err != nil {
++			t.Fatalf("start %s: %v", label, err)
++		}
++		t.Cleanup(func() { _ = tun.Close() })
++
++		ln, err := tun.ListenTCP(8765)
++		if err != nil {
++			t.Fatal(err)
++		}
++		t.Cleanup(func() { _ = ln.Close() })
++
++		dir := t.TempDir()
++		creds, _, _ := auth.LoadOrCreateCredentials(dir+"/creds.json", "fallback-pass-123")
++		sessions, _ := auth.NewSessionStore(dir+"/sessions.json", time.Hour)
++		replay := coordclient.NewReplayCache()
++		_, trustedNet, _ := net.ParseCIDR("10.8.0.1/32")
++		authenticator := auth.New(auth.Options{
++			Credentials: creds,
++			Sessions:    sessions,
++			Trusted:     []*net.IPNet{trustedNet},
++			PublicURL:   "https://10.8.0.1",
++			LoginPage: func(w http.ResponseWriter, r *http.Request) {
++				w.WriteHeader(http.StatusUnauthorized)
++				_, _ = io.WriteString(w, "login-required")
++			},
++			SSOVerifier: func(ticket string, peekOnly bool) bool {
++				return coordclient.VerifySSOTicket(ticket, e2eKeyHex, "alice", pcID, replay, peekOnly)
++			},
++		})
++		mux := http.NewServeMux()
++		mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
++			_, _ = io.WriteString(w, label+":OK")
++		})
++		mux.HandleFunc("/connect-websocket", func(w http.ResponseWriter, r *http.Request) {
++			c, err := websocket.Accept(w, r, &websocket.AcceptOptions{OriginPatterns: []string{"10.8.0.1"}})
++			if err != nil {
++				return
++			}
++			defer c.CloseNow()
++			typ, data, err := c.Read(r.Context())
++			if err != nil {
++				return
++			}
++			_ = c.Write(r.Context(), typ, []byte("WS:"+label+":"+string(data)))
++			_ = c.Close(websocket.StatusNormalClosure, "done")
++		})
++		srv := &http.Server{Handler: authenticator.Middleware(mux)}
++		go func() { _ = srv.Serve(ln) }()
++		t.Cleanup(func() { _ = srv.Close() })
++		return tun
++	}
++
++	pc1KeyPriv, pc1KeyPub, _ := wgtunnel.GenerateWGKeyPair()
++	pc2KeyPriv, pc2KeyPub, _ := wgtunnel.GenerateWGKeyPair()
++	_ = startPCWithKnownKey("PC-1", "dev_pc1", "10.8.0.10", pc1KeyPriv, pc1KeyPub)
++	_ = startPCWithKnownKey("PC-2", "dev_pc2", "10.8.0.11", pc2KeyPriv, pc2KeyPub)
++
++	if err := hubDev.IpcSet(fmt.Sprintf("public_key=%s\nallowed_ip=10.8.0.12/32\n", keyBase64ToHex(t, phonePub))); err != nil {
++		t.Fatal(err)
++	}
++
++	// Hub dynamic HTTPS reverse proxy on 10.8.0.1:443
++	var routeMu sync.Mutex
++	selectedTarget := "10.8.0.10:8765"
++	pcIPs := map[string]string{"dev_pc1": "10.8.0.10:8765", "dev_pc2": "10.8.0.11:8765"}
++
++	hubLn, err := hubNet.ListenTCP(&net.TCPAddr{IP: net.ParseIP("10.8.0.1"), Port: 443})
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = hubLn.Close() })
++
++	hubProxy := &httputil.ReverseProxy{
++		Transport: &http.Transport{
++			DialContext:        hubNet.DialContext,
++			DisableCompression: true,
++		},
++		FlushInterval: -1,
++		Rewrite: func(pr *httputil.ProxyRequest) {
++			if pr.In.URL.Path == "/__agy/sso" {
++				parts := strings.Split(pr.In.URL.Query().Get("ticket"), ".")
++				if len(parts) == 2 {
++					if raw, derr := base64.RawURLEncoding.DecodeString(parts[0]); derr == nil {
++						var c struct {
++							T string `json:"t"`
++						}
++						if json.Unmarshal(raw, &c) == nil && pcIPs[c.T] != "" {
++							routeMu.Lock()
++							selectedTarget = pcIPs[c.T]
++							routeMu.Unlock()
++						}
++					}
++				}
++			}
++			routeMu.Lock()
++			host := selectedTarget
++			routeMu.Unlock()
++			pr.SetURL(&url.URL{Scheme: "http", Host: host})
++			pr.Out.Host = pr.In.Host
++			pr.Out.Header.Set("X-Forwarded-For", "10.8.0.12")
++			pr.Out.Header.Set("X-Forwarded-Host", pr.In.Host)
++			pr.Out.Header.Set("X-Forwarded-Proto", "https")
++		},
++	}
++
++	hubHTTPS := &http.Server{Handler: hubProxy}
++	go func() {
++		_ = hubHTTPS.Serve(tls.NewListener(hubLn, &tls.Config{
++			MinVersion:   tls.VersionTLS13,
++			Certificates: []tls.Certificate{hubCert},
++		}))
++	}()
++	t.Cleanup(func() { _ = hubHTTPS.Close() })
++
++	// Start Phone tunnel at 10.8.0.12
++	phoneTun, err := wgtunnel.Start(wgtunnel.Config{
++		Endpoint:         hubEndpoint,
++		ClientPrivateKey: phonePriv,
++		ServerPublicKey:  hubPub,
++		ClientAddress:    "10.8.0.12",
++		AllowedIP:        "10.8.0.1/32",
++		MTU:              1280,
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = phoneTun.Close() })
++
++	jar, _ := cookiejar.New(nil)
++	tlsCfg, err := wgtunnel.BuildPinnedTLSConfig("10.8.0.1", rootPEM, "", nil, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	phoneClient := &http.Client{
++		Timeout: 10 * time.Second,
++		Jar:     jar,
++		Transport: &http.Transport{
++			DialContext:     phoneTun.DialContext,
++			TLSClientConfig: tlsCfg,
++		},
++	}
++
++	// 1. SSO login to PC-1 -> 302 -> /?useWebSocket=true -> 200 PC-1:OK
++	t1 := signTestSSOTicket(t, e2eKeyHex, "alice", "dev_phone", "dev_pc1")
++	resp1, err := phoneClient.Get("https://10.8.0.1/__agy/sso?ticket=" + url.QueryEscape(t1))
++	if err != nil {
++		t.Fatalf("SSO to PC-1 failed: %v", err)
++	}
++	body1, _ := io.ReadAll(resp1.Body)
++	resp1.Body.Close()
++	if resp1.StatusCode != http.StatusOK || string(body1) != "PC-1:OK" {
++		t.Fatalf("PC-1 response = %d %q, want 200 PC-1:OK", resp1.StatusCode, string(body1))
++	}
++
++	// 2. WebSocket 101 echo over WireGuard + Hub proxy + PC-1 auth cookie
++	wsCtx, wsCancel := context.WithTimeout(context.Background(), 10*time.Second)
++	defer wsCancel()
++	wsHeaders := http.Header{}
++	wsHeaders.Set("Origin", "https://10.8.0.1")
++	u10801, _ := url.Parse("https://10.8.0.1")
++	for _, c := range jar.Cookies(u10801) {
++		wsHeaders.Add("Cookie", c.Name+"="+c.Value)
++	}
++	wsConn, _, err := websocket.Dial(wsCtx, "wss://10.8.0.1/connect-websocket", &websocket.DialOptions{
++		HTTPClient: phoneClient,
++		HTTPHeader: wsHeaders,
++	})
++	if err != nil {
++		t.Fatalf("WebSocket dial failed: %v", err)
++	}
++	if err := wsConn.Write(wsCtx, websocket.MessageText, []byte("hello-pc1")); err != nil {
++		t.Fatal(err)
++	}
++	_, wsEcho, err := wsConn.Read(wsCtx)
++	if err != nil || string(wsEcho) != "WS:PC-1:hello-pc1" {
++		t.Fatalf("WS echo = %q err=%v", string(wsEcho), err)
++	}
++	_ = wsConn.Close(websocket.StatusNormalClosure, "ok")
++
++	// 3. Switch to PC-2 with a fresh SSO ticket -> seamlessly authenticates against PC-2
++	t2 := signTestSSOTicket(t, e2eKeyHex, "alice", "dev_phone", "dev_pc2")
++	resp2, err := phoneClient.Get("https://10.8.0.1/__agy/sso?ticket=" + url.QueryEscape(t2))
++	if err != nil {
++		t.Fatalf("SSO to PC-2 failed: %v", err)
++	}
++	body2, _ := io.ReadAll(resp2.Body)
++	resp2.Body.Close()
++	if resp2.StatusCode != http.StatusOK || string(body2) != "PC-2:OK" {
++		t.Fatalf("PC-2 response = %d %q, want 200 PC-2:OK", resp2.StatusCode, string(body2))
++	}
++
++	// 4. Replaying t2 must fail (no-redirect client check)
++	noRedirectClient := &http.Client{
++		Timeout:   10 * time.Second,
++		Transport: phoneClient.Transport,
++		CheckRedirect: func(*http.Request, []*http.Request) error {
++			return http.ErrUseLastResponse
++		},
++	}
++	replayResp, err := noRedirectClient.Get("https://10.8.0.1/__agy/sso?ticket=" + url.QueryEscape(t2))
++	if err != nil {
++		t.Fatal(err)
++	}
++	replayResp.Body.Close()
++	if replayResp.StatusCode != http.StatusFound || replayResp.Header.Get("Location") != auth.LoginPath {
++		t.Fatalf("replay status=%d loc=%q, want 302 -> %s", replayResp.StatusCode, replayResp.Header.Get("Location"), auth.LoginPath)
++	}
++
++	// 5. Wrong-password e2eKey ticket must fail
++	badTicket := signTestSSOTicket(t, wrongE2EKeyHex, "alice", "dev_phone", "dev_pc2")
++	badResp, err := noRedirectClient.Get("https://10.8.0.1/__agy/sso?ticket=" + url.QueryEscape(badTicket))
++	if err != nil {
++		t.Fatal(err)
++	}
++	badResp.Body.Close()
++	if badResp.StatusCode != http.StatusFound || badResp.Header.Get("Location") != auth.LoginPath {
++		t.Fatalf("wrong-key ticket status=%d loc=%q, want 302 -> %s", badResp.StatusCode, badResp.Header.Get("Location"), auth.LoginPath)
++	}
++}
+diff --git a/internal/wgtunnel/netstack_listener.go b/internal/wgtunnel/netstack_listener.go
+new file mode 100644
+index 0000000..b622883
+--- /dev/null
++++ b/internal/wgtunnel/netstack_listener.go
+@@ -0,0 +1,23 @@
++package wgtunnel
++
++import (
++	"sync"
++
++	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
++)
++
++// netstackListener wraps *gonet.TCPListener so Close() unblocks Accept()
++// immediately by calling Shutdown() before Close().
++type netstackListener struct {
++	*gonet.TCPListener
++	closeOnce sync.Once
++}
++
++func (l *netstackListener) Close() error {
++	var err error
++	l.closeOnce.Do(func() {
++		l.Shutdown()
++		err = l.TCPListener.Close()
++	})
++	return err
++}
+diff --git a/internal/wgtunnel/tunnel.go b/internal/wgtunnel/tunnel.go
+new file mode 100644
+index 0000000..9be737b
+--- /dev/null
++++ b/internal/wgtunnel/tunnel.go
+@@ -0,0 +1,319 @@
++package wgtunnel
++
++import (
++	"context"
++	"crypto/rand"
++	"crypto/sha256"
++	"crypto/subtle"
++	"crypto/tls"
++	"crypto/x509"
++	"encoding/base64"
++	"encoding/hex"
++	"errors"
++	"fmt"
++	"net"
++	"net/http"
++	"net/netip"
++	"strings"
++	"sync"
++	"time"
++
++	"golang.org/x/crypto/curve25519"
++	"golang.zx2c4.com/wireguard/conn"
++	"golang.zx2c4.com/wireguard/device"
++	"golang.zx2c4.com/wireguard/tun"
++	"golang.zx2c4.com/wireguard/tun/netstack"
++)
++
++const (
++	defaultMTU          = 1280
++	defaultAllowedIP    = "10.8.0.1/32"
++	defaultKeepaliveSec = 25
++)
++
++type Config struct {
++	Endpoint         string
++	ClientPrivateKey string
++	ServerPublicKey  string
++	ClientAddress    string
++	AllowedIP        string
++	MTU              int
++}
++
++type Tunnel struct {
++	mu         sync.Mutex
++	dev        *device.Device
++	bind       conn.Bind
++	tunDev     tun.Device
++	tnet       *netstack.Net
++	clientIP   netip.Addr
++	endpointIP net.IP
++	closed     bool
++	closeOnce  sync.Once
++}
++
++// GenerateWGKeyPair generates a base64 Curve25519 keypair for WireGuard.
++func GenerateWGKeyPair() (privB64, pubB64 string, err error) {
++	var priv [32]byte
++	if _, err := rand.Read(priv[:]); err != nil {
++		return "", "", err
++	}
++	priv[0] &= 248
++	priv[31] &= 127
++	priv[31] |= 64
++
++	var pub [32]byte
++	curve25519.ScalarBaseMult(&pub, &priv)
++	return base64.StdEncoding.EncodeToString(priv[:]), base64.StdEncoding.EncodeToString(pub[:]), nil
++}
++
++// Start brings up a userspace WireGuard tunnel backed by gVisor netstack.
++func Start(cfg Config) (*Tunnel, error) {
++	if strings.TrimSpace(cfg.Endpoint) == "" {
++		return nil, errors.New("endpoint is required")
++	}
++	resolvedEP, err := net.ResolveUDPAddr("udp", strings.TrimSpace(cfg.Endpoint))
++	if err != nil {
++		return nil, fmt.Errorf("resolve WireGuard endpoint %q: %w", cfg.Endpoint, err)
++	}
++	clientIP, err := parseAddr(cfg.ClientAddress)
++	if err != nil {
++		return nil, fmt.Errorf("invalid client address %q: %w", cfg.ClientAddress, err)
++	}
++	privHex, err := keyToHex(cfg.ClientPrivateKey)
++	if err != nil {
++		return nil, fmt.Errorf("invalid client private key: %w", err)
++	}
++	peerHex, err := keyToHex(cfg.ServerPublicKey)
++	if err != nil {
++		return nil, fmt.Errorf("invalid server public key: %w", err)
++	}
++	allowedIP := strings.TrimSpace(cfg.AllowedIP)
++	if allowedIP == "" {
++		allowedIP = defaultAllowedIP
++	}
++	if _, err := netip.ParsePrefix(allowedIP); err != nil {
++		return nil, fmt.Errorf("invalid allowed IP %q: %w", allowedIP, err)
++	}
++	mtu := cfg.MTU
++	if mtu < 576 || mtu > 1500 {
++		mtu = defaultMTU
++	}
++
++	tunDev, tnet, err := netstack.CreateNetTUN([]netip.Addr{clientIP}, nil, mtu)
++	if err != nil {
++		return nil, fmt.Errorf("create netstack tun: %w", err)
++	}
++
++	bind := conn.NewDefaultBind()
++	dev := device.NewDevice(tunDev, bind, device.NewLogger(device.LogLevelError, "[wg-pc] "))
++	ipcCfg := fmt.Sprintf(
++		"private_key=%s\npublic_key=%s\nendpoint=%s\nallowed_ip=%s\npersistent_keepalive_interval=%d\n",
++		privHex,
++		peerHex,
++		resolvedEP.String(),
++		allowedIP,
++		defaultKeepaliveSec,
++	)
++	if err := dev.IpcSet(ipcCfg); err != nil {
++		dev.Close()
++		return nil, fmt.Errorf("wireguard IpcSet: %w", err)
++	}
++	if err := dev.Up(); err != nil {
++		dev.Close()
++		return nil, fmt.Errorf("wireguard Up: %w", err)
++	}
++
++	bindPhysicalInterfaceIfNeeded(bind, resolvedEP.IP)
++
++	return &Tunnel{
++		dev:        dev,
++		bind:       bind,
++		tunDev:     tunDev,
++		tnet:       tnet,
++		clientIP:   clientIP,
++		endpointIP: resolvedEP.IP,
++	}, nil
++}
++
++// ListenTCP opens a TCP listener inside the userspace WireGuard netstack.
++func (t *Tunnel) ListenTCP(port int) (net.Listener, error) {
++	t.mu.Lock()
++	closed := t.closed
++	tnet := t.tnet
++	ip := t.clientIP
++	t.mu.Unlock()
++
++	if closed || tnet == nil {
++		return nil, net.ErrClosed
++	}
++	ln, err := tnet.ListenTCP(&net.TCPAddr{IP: ip.AsSlice(), Port: port})
++	if err != nil {
++		return nil, err
++	}
++	return &netstackListener{TCPListener: ln}, nil
++}
++
++// DialContext dials an address through the userspace WireGuard tunnel.
++func (t *Tunnel) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
++	t.mu.Lock()
++	closed := t.closed
++	tnet := t.tnet
++	t.mu.Unlock()
++
++	if closed || tnet == nil {
++		return nil, net.ErrClosed
++	}
++	return tnet.DialContext(ctx, network, address)
++}
++
++// HTTPClient returns a pinned TLS 1.3 HTTP client routed exclusively through the WireGuard tunnel.
++func (t *Tunnel) HTTPClient(rootCAPEM, pinnedSPKI string, timeout time.Duration) (*http.Client, error) {
++	if timeout <= 0 {
++		timeout = 10 * time.Second
++	}
++	tlsCfg, err := BuildPinnedTLSConfig("10.8.0.1", rootCAPEM, pinnedSPKI, nil, nil)
++	if err != nil {
++		return nil, err
++	}
++	return &http.Client{
++		Timeout: timeout,
++		Transport: &http.Transport{
++			DialContext:       t.DialContext,
++			TLSClientConfig:   tlsCfg,
++			DisableKeepAlives: true,
++		},
++	}, nil
++}
++
++// Rebind refreshes WireGuard's UDP socket after Windows sleep/wake or network changes.
++func (t *Tunnel) Rebind() {
++	t.mu.Lock()
++	closed := t.closed
++	dev := t.dev
++	bind := t.bind
++	epIP := t.endpointIP
++	t.mu.Unlock()
++
++	if closed || dev == nil {
++		return
++	}
++	_ = dev.BindUpdate()
++	bindPhysicalInterfaceIfNeeded(bind, epIP)
++}
++
++// Close tears down the WireGuard device and netstack.
++func (t *Tunnel) Close() error {
++	t.closeOnce.Do(func() {
++		t.mu.Lock()
++		t.closed = true
++		dev := t.dev
++		t.mu.Unlock()
++		if dev != nil {
++			dev.Close()
++		}
++	})
++	return nil
++}
++
++// ClientIP returns the assigned WireGuard virtual IP string.
++func (t *Tunnel) ClientIP() string {
++	return t.clientIP.String()
++}
++
++// BuildPinnedTLSConfig builds a TLS 1.3 config verified against rootCAPEM or pinnedSPKI.
++func BuildPinnedTLSConfig(serverHost, rootCAPEM, pinnedSPKI string, capturedSPKI *string, capturedLeaf **x509.Certificate) (*tls.Config, error) {
++	var pool *x509.CertPool
++	if strings.TrimSpace(rootCAPEM) != "" {
++		pool = x509.NewCertPool()
++		if !pool.AppendCertsFromPEM([]byte(rootCAPEM)) {
++			return nil, errors.New("invalid rootCAPEM")
++		}
++	}
++
++	return &tls.Config{
++		MinVersion:         tls.VersionTLS13,
++		InsecureSkipVerify: true, // Explicitly verified inside VerifyPeerCertificate
++		VerifyPeerCertificate: func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
++			if len(rawCerts) == 0 {
++				return errors.New("server presented no TLS certificates")
++			}
++			certs := make([]*x509.Certificate, 0, len(rawCerts))
++			inter := x509.NewCertPool()
++			for i, raw := range rawCerts {
++				c, err := x509.ParseCertificate(raw)
++				if err != nil {
++					return fmt.Errorf("parse peer certificate: %w", err)
++				}
++				certs = append(certs, c)
++				if i > 0 {
++					inter.AddCert(c)
++				}
++			}
++			leaf := certs[0]
++			now := time.Now()
++			if now.Before(leaf.NotBefore) || now.After(leaf.NotAfter) {
++				return errors.New("server certificate expired or not yet valid")
++			}
++
++			sum := sha256.Sum256(leaf.RawSubjectPublicKeyInfo)
++			spki := base64.StdEncoding.EncodeToString(sum[:])
++
++			if pool != nil {
++				opts := x509.VerifyOptions{
++					Roots:         pool,
++					Intermediates: inter,
++					CurrentTime:   now,
++				}
++				if serverHost != "" {
++					opts.DNSName = serverHost
++				}
++				if _, err := leaf.Verify(opts); err != nil {
++					return fmt.Errorf("TLS root CA verification failed: %w", err)
++				}
++			} else if strings.TrimSpace(pinnedSPKI) != "" {
++				if subtle.ConstantTimeCompare([]byte(spki), []byte(strings.TrimSpace(pinnedSPKI))) != 1 {
++					return errors.New("TLS server public key pin mismatch")
++				}
++			}
++
++			if capturedSPKI != nil {
++				*capturedSPKI = spki
++			}
++			if capturedLeaf != nil {
++				*capturedLeaf = leaf
++			}
++			return nil
++		},
++	}, nil
++}
++
++func parseAddr(raw string) (netip.Addr, error) {
++	trimmed := strings.TrimSpace(raw)
++	if strings.Contains(trimmed, "/") {
++		pfx, err := netip.ParsePrefix(trimmed)
++		if err != nil {
++			return netip.Addr{}, err
++		}
++		return pfx.Addr(), nil
++	}
++	return netip.ParseAddr(trimmed)
++}
++
++func keyToHex(key string) (string, error) {
++	k := strings.TrimSpace(key)
++	if len(k) == 64 {
++		raw, err := hex.DecodeString(k)
++		if err == nil && len(raw) == 32 {
++			return strings.ToLower(k), nil
++		}
++	}
++	raw, err := base64.StdEncoding.DecodeString(k)
++	if err != nil {
++		return "", err
++	}
++	if len(raw) != 32 {
++		return "", fmt.Errorf("expected 32-byte wireguard key, got %d bytes", len(raw))
++	}
++	return hex.EncodeToString(raw), nil
++}

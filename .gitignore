@@ -34,6 +34,7 @@ android-app/app/build/
 android-app/app/libs/*.aar
 android-app/app/src/main/res/raw/agy_root_ca.pem
 android-app/local.properties
+android-app/preview/
 
 # Local agent / IDE tooling state
 .claude/

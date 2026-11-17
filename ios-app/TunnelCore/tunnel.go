@@ -26,7 +26,7 @@ const (
 	defaultKeepaliveSec  = 25
 )
 
-// Config defines the JSON configuration loaded by the iOS app.
+// Config defines the JSON configuration loaded by the mobile apps.
 type Config struct {
 	Endpoint         string `json:"endpoint"`
 	ClientPrivateKey string `json:"clientPrivateKey"`
@@ -36,6 +36,17 @@ type Config struct {
 	TargetURL        string `json:"targetURL,omitempty"`
 	PreferredPort    int    `json:"preferredPort,omitempty"`
 	MTU              int    `json:"mtu,omitempty"`
+
+	// v3 Account Mode fields (omitted in legacy manual configs)
+	Mode         string `json:"mode,omitempty"`
+	ServerAddr   string `json:"serverAddr,omitempty"`
+	Username     string `json:"username,omitempty"`
+	DeviceID     string `json:"deviceId,omitempty"`
+	DeviceToken  string `json:"deviceToken,omitempty"`
+	E2EKeyHex    string `json:"e2eKey,omitempty"`
+	SelectedPCID string `json:"selectedPcId,omitempty"`
+	RootCAPEM    string `json:"rootCAPEM,omitempty"`
+	PinnedSPKI   string `json:"pinnedSPKI,omitempty"`
 }
 
 // Manager owns the local loopback SOCKS5 proxy and userspace WireGuard tunnel.
@@ -174,17 +185,25 @@ func (m *Manager) StatusJSON() string {
 		port = m.socks.port
 	}
 	payload := struct {
-		State     string `json:"state"`
-		SocksPort int    `json:"socksPort"`
-		ClientIP  string `json:"clientAddress"`
-		Endpoint  string `json:"endpoint"`
-		LastError string `json:"lastError,omitempty"`
+		State        string `json:"state"`
+		SocksPort    int    `json:"socksPort"`
+		ClientIP     string `json:"clientAddress"`
+		Endpoint     string `json:"endpoint"`
+		Mode         string `json:"mode,omitempty"`
+		Username     string `json:"username,omitempty"`
+		DeviceID     string `json:"deviceId,omitempty"`
+		SelectedPCID string `json:"selectedPcId,omitempty"`
+		LastError    string `json:"lastError,omitempty"`
 	}{
-		State:     m.state,
-		SocksPort: port,
-		ClientIP:  m.cfg.ClientAddress,
-		Endpoint:  m.cfg.Endpoint,
-		LastError: m.lastErr,
+		State:        m.state,
+		SocksPort:    port,
+		ClientIP:     m.cfg.ClientAddress,
+		Endpoint:     m.cfg.Endpoint,
+		Mode:         m.cfg.Mode,
+		Username:     m.cfg.Username,
+		DeviceID:     m.cfg.DeviceID,
+		SelectedPCID: m.cfg.SelectedPCID,
+		LastError:    m.lastErr,
 	}
 	b, _ := json.Marshal(payload)
 	return string(b)

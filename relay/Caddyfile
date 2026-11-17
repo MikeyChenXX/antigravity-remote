@@ -5,13 +5,14 @@
 
 https://10.8.0.1 {
     bind 10.8.0.1
-    tls internal
+    tls /etc/agy-coord/pki/server.crt /etc/agy-coord/pki/server.key
 
     encode zstd gzip
 
-    reverse_proxy http://10.8.0.2:8765 {
+    reverse_proxy http://127.0.0.1:9080 {
         flush_interval -1
         header_up Host {host}
+        header_up X-Real-Peer-IP {remote_host}
         header_up X-Forwarded-Host {host}
         header_up X-Forwarded-Proto {scheme}
     }

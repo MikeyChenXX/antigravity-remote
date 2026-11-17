@@ -4,15 +4,35 @@ import UIKit
 import WebKit
 
 struct WebContainerView: UIViewRepresentable {
-    let targetURL: URL
+    let baseURL: URL
+    let initialLoadURL: URL
     let socksPort: Int
     @Binding var pendingDeepLinkPath: String?
     var onError: (String?) -> Void
 
     private static let storeIdentifier = UUID(uuidString: "A6719A71-0001-4000-8000-100800018765")!
 
+    static func clearSessionCookies() {
+        let dataStore = WKWebsiteDataStore(forIdentifier: storeIdentifier)
+        dataStore.httpCookieStore.getAllCookies { cookies in
+            for cookie in cookies {
+                dataStore.httpCookieStore.delete(cookie)
+            }
+        }
+    }
+
     func makeCoordinator() -> Coordinator {
-        Coordinator(targetURL: targetURL, onError: onError)
+        Coordinator(baseURL: baseURL, onError: onError, onSSOLanded: { webView in
+            if let path = pendingDeepLinkPath {
+                let clean = path.hasPrefix("/") ? path : "/" + path
+                if let dest = URL(string: baseURL.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/")) + clean) {
+                    webView.load(URLRequest(url: dest))
+                }
+                DispatchQueue.main.async {
+                    pendingDeepLinkPath = nil
+                }
+            }
+        })
     }
 
     func makeUIView(context: Context) -> WKWebView {
@@ -41,15 +61,17 @@ struct WebContainerView: UIViewRepresentable {
         webView.uiDelegate = context.coordinator
 
         context.coordinator.webView = webView
-        webView.load(URLRequest(url: targetURL))
+        webView.load(URLRequest(url: initialLoadURL))
         return webView
     }
 
     func updateUIView(_ webView: WKWebView, context: Context) {
-        context.coordinator.targetURL = targetURL
-        if let path = pendingDeepLinkPath {
+        context.coordinator.baseURL = baseURL
+        if let path = pendingDeepLinkPath,
+           let cur = webView.url,
+           !cur.path.contains("/__agy/sso") {
             let clean = path.hasPrefix("/") ? path : "/" + path
-            if let dest = URL(string: targetURL.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/")) + clean) {
+            if let dest = URL(string: baseURL.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/")) + clean) {
                 webView.load(URLRequest(url: dest))
             }
             DispatchQueue.main.async {
@@ -59,13 +81,15 @@ struct WebContainerView: UIViewRepresentable {
     }
 
     final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
-        var targetURL: URL
+        var baseURL: URL
         var onError: (String?) -> Void
+        var onSSOLanded: (WKWebView) -> Void
         weak var webView: WKWebView?
 
-        init(targetURL: URL, onError: @escaping (String?) -> Void) {
-            self.targetURL = targetURL
+        init(baseURL: URL, onError: @escaping (String?) -> Void, onSSOLanded: @escaping (WKWebView) -> Void) {
+            self.baseURL = baseURL
             self.onError = onError
+            self.onSSOLanded = onSSOLanded
         }
 
         func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
@@ -74,7 +98,7 @@ struct WebContainerView: UIViewRepresentable {
                 return
             }
             if url.scheme == "http" || url.scheme == "https" {
-                if url.host != targetURL.host {
+                if url.host != baseURL.host {
                     UIApplication.shared.open(url)
                     decisionHandler(.cancel)
                     return
@@ -85,6 +109,9 @@ struct WebContainerView: UIViewRepresentable {
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
             onError(nil)
+            if let cur = webView.url, !cur.path.contains("/__agy/sso") {
+                onSSOLanded(webView)
+            }
         }
 
         func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
@@ -101,7 +128,7 @@ struct WebContainerView: UIViewRepresentable {
 
         func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration, for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
             if let url = navigationAction.request.url {
-                if url.host == targetURL.host {
+                if url.host == baseURL.host {
                     webView.load(URLRequest(url: url))
                 } else {
                     UIApplication.shared.open(url)

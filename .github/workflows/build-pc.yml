@@ -1,0 +1,51 @@
+name: Build PC Standalone EXE
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'desktop/patches/agy-server-v3.patch'
+      - '.github/workflows/build-pc.yml'
+
+jobs:
+  build-pc:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.24.x'
+
+      - name: Clone AFSlayer/antigravity-server at baseline c431d4a
+        shell: pwsh
+        run: |
+          git -c core.autocrlf=false clone https://github.com/AFSlayer/antigravity-server.git "${env:RUNNER_TEMP}\agy-src"
+          git -C "${env:RUNNER_TEMP}\agy-src" -c core.autocrlf=false checkout c431d4a
+          git -C "${env:RUNNER_TEMP}\agy-src" apply "${env:GITHUB_WORKSPACE}\desktop\patches\agy-server-v3.patch"
+
+      - name: Run Go unit and E2E tests
+        shell: pwsh
+        working-directory: ${{ runner.temp }}\agy-src
+        env:
+          AGY_SKIP_GEMINI_CONFIG_SYNC: '1'
+        run: |
+          go test -ldflags="-checklinkname=0" ./cmd/... ./internal/assets ./internal/auth ./internal/config ./internal/coordclient ./internal/httpenc ./internal/loopback ./internal/lsproc ./internal/systray ./internal/ui ./internal/wgtunnel
+          go test ./internal/patches -run "TestHTML|TestCacheKey|TestAllGoFilesAreGofmtFormatted|TestV232"
+
+      - name: Build AntigravityRemote.exe and agy-remote-cli.exe
+        shell: pwsh
+        working-directory: ${{ runner.temp }}\agy-src
+        run: |
+          New-Item -ItemType Directory -Path "${env:GITHUB_WORKSPACE}\pc-dist" -Force | Out-Null
+          go build -ldflags="-H=windowsgui -s -w -checklinkname=0" -o "${env:GITHUB_WORKSPACE}\pc-dist\AntigravityRemote.exe" .\cmd\agy-pc
+          go build -ldflags="-s -w -checklinkname=0" -o "${env:GITHUB_WORKSPACE}\pc-dist\agy-remote-cli.exe" .\cmd\agy-server
+
+      - name: Upload PC executable artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: AntigravityRemote-pc-win64
+          path: pc-dist/
+          retention-days: 30

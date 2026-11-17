@@ -31,6 +31,11 @@ jobs:
         with:
           gradle-version: '8.10.2'
 
+      - name: Test TunnelCore Go module
+        working-directory: ios-app/TunnelCore
+        run: |
+          go test -v -ldflags="-checklinkname=0" ./...
+
       - name: Build TunnelCore.aar with gomobile
         run: |
           echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"

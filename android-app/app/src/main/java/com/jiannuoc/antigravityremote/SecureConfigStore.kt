@@ -4,11 +4,22 @@ import android.content.Context
 import android.content.SharedPreferences
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
+import org.json.JSONArray
+import java.io.BufferedReader
+import java.io.InputStreamReader
 
 object SecureConfigStore {
     private const val PREF_NAME = "agy_secure_tunnel_prefs"
     private const val FALLBACK_PREF_NAME = "agy_tunnel_fallback_prefs"
     private const val KEY_TUNNEL_JSON = "tunnel_config_json"
+    private const val KEY_LAST_SERVER_ADDR = "last_coord_server_addr"
+    private const val KEY_LAST_USERNAME = "last_coord_username"
+    private const val KEY_PINNED_SESSIONS = "pinned_session_ids_json"
+    private const val KEY_RULE_PATHS = "saved_rule_paths_json"
+    private const val KEY_WORKSPACES = "saved_workspaces_json"
+
+    const val DEFAULT_COORD_SERVER = "47.118.28.43:51821"
+    const val DEFAULT_WORKSPACE = "d:\\Antigravity远程"
 
     private fun openPrefs(context: Context): SharedPreferences {
         return try {
@@ -38,5 +49,108 @@ object SecureConfigStore {
 
     fun clearConfig(context: Context) {
         openPrefs(context).edit().remove(KEY_TUNNEL_JSON).commit()
+    }
+
+    fun loadLastServerAddr(context: Context): String {
+        val raw = openPrefs(context).getString(KEY_LAST_SERVER_ADDR, null)?.trim()
+        return if (raw.isNullOrEmpty()) DEFAULT_COORD_SERVER else raw
+    }
+
+    fun saveLastServerAddr(context: Context, serverAddr: String) {
+        val trimmed = serverAddr.trim()
+        if (trimmed.isNotEmpty()) {
+            openPrefs(context).edit().putString(KEY_LAST_SERVER_ADDR, trimmed).commit()
+        }
+    }
+
+    fun loadLastUsername(context: Context): String {
+        return openPrefs(context).getString(KEY_LAST_USERNAME, null)?.trim().orEmpty()
+    }
+
+    fun saveLastUsername(context: Context, username: String) {
+        val trimmed = username.trim()
+        if (trimmed.isNotEmpty()) {
+            openPrefs(context).edit().putString(KEY_LAST_USERNAME, trimmed).commit()
+        }
+    }
+
+    fun loadPinnedSessionIds(context: Context): Set<String> {
+        return loadStringList(context, KEY_PINNED_SESSIONS).toSet()
+    }
+
+    fun togglePinnedSession(context: Context, sessionId: String): Set<String> {
+        val clean = sessionId.trim()
+        if (clean.isEmpty()) return loadPinnedSessionIds(context)
+        val current = loadPinnedSessionIds(context).toMutableSet()
+        if (!current.add(clean)) {
+            current.remove(clean)
+        }
+        saveStringList(context, KEY_PINNED_SESSIONS, current.toList())
+        return current
+    }
+
+    fun loadSavedRulePaths(context: Context): List<String> {
+        val saved = loadStringList(context, KEY_RULE_PATHS)
+        if (saved.isNotEmpty()) return saved
+        return listOf(
+            "d:\\Antigravity远程\\.agent\\rules\\android-ui.md",
+            "~/.gemini/GEMINI.md"
+        )
+    }
+
+    fun addSavedRulePath(context: Context, path: String): List<String> {
+        val clean = path.trim()
+        val list = loadSavedRulePaths(context).toMutableList()
+        if (clean.isNotEmpty() && !list.contains(clean)) {
+            list.add(0, clean)
+            saveStringList(context, KEY_RULE_PATHS, list)
+        }
+        return list
+    }
+
+    fun loadSavedWorkspaces(context: Context): List<String> {
+        val saved = loadStringList(context, KEY_WORKSPACES)
+        if (saved.isNotEmpty()) return saved
+        return listOf(DEFAULT_WORKSPACE)
+    }
+
+    fun addSavedWorkspace(context: Context, workspace: String): List<String> {
+        val clean = workspace.trim()
+        val list = loadSavedWorkspaces(context).toMutableList()
+        if (clean.isNotEmpty() && !list.contains(clean)) {
+            list.add(0, clean)
+            saveStringList(context, KEY_WORKSPACES, list)
+        }
+        return list
+    }
+
+    fun loadEmbeddedRootCA(context: Context): String {
+        val resId = context.resources.getIdentifier("agy_root_ca", "raw", context.packageName)
+        if (resId == 0) return ""
+        return runCatching {
+            context.resources.openRawResource(resId).use { stream ->
+                BufferedReader(InputStreamReader(stream, Charsets.UTF_8)).readText().trim()
+            }
+        }.getOrDefault("")
+    }
+
+    private fun loadStringList(context: Context, key: String): List<String> {
+        val raw = openPrefs(context).getString(key, null)?.trim().orEmpty()
+        if (raw.isEmpty()) return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val v = arr.optString(i).trim()
+                    if (v.isNotEmpty()) add(v)
+                }
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    private fun saveStringList(context: Context, key: String, items: List<String>) {
+        val arr = JSONArray()
+        items.forEach { arr.put(it) }
+        openPrefs(context).edit().putString(key, arr.toString()).commit()
     }
 }

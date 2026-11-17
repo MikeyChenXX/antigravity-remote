@@ -18,7 +18,8 @@ struct AntigravityRemoteApp: App {
 
                 if tunnel.hasConfig && tunnel.socksPort > 0 {
                     WebContainerView(
-                        targetURL: tunnel.targetURL,
+                        baseURL: tunnel.targetURL,
+                        initialLoadURL: tunnel.initialLoadURL,
                         socksPort: tunnel.socksPort,
                         pendingDeepLinkPath: $pendingDeepLinkPath,
                         onError: { err in
@@ -29,10 +30,10 @@ struct AntigravityRemoteApp: App {
                     .ignoresSafeArea(.container, edges: [.top, .bottom])
                 } else {
                     VStack(spacing: 16) {
-                        Image(systemName: "lock.shield")
+                        Image(systemName: "person.badge.key.fill")
                             .font(.system(size: 44))
                             .foregroundStyle(.secondary)
-                        Text("Configure WireGuard Tunnel")
+                        Text("Sign In to Antigravity")
                             .font(.headline)
                             .foregroundStyle(.white)
                         if let err = tunnel.lastError {
@@ -42,7 +43,7 @@ struct AntigravityRemoteApp: App {
                                 .multilineTextAlignment(.center)
                                 .padding(.horizontal)
                         }
-                        Button("Open Tunnel Settings") {
+                        Button("Sign In / Tunnel Settings") {
                             showSettings = true
                         }
                         .buttonStyle(.borderedProminent)
@@ -74,7 +75,7 @@ struct AntigravityRemoteApp: App {
                     .padding()
                 }
 
-                // Subtle corner trigger for tunnel settings & reload
+                // Subtle corner trigger for account & tunnel settings
                 Button {
                     showSettings = true
                 } label: {
@@ -115,7 +116,10 @@ struct AntigravityRemoteApp: App {
                 }
             }
             .sheet(isPresented: $showSettings) {
-                SettingsSheetView(tunnel: tunnel)
+                SettingsSheetView(tunnel: tunnel, onReloadWeb: {
+                    webError = nil
+                    webReloadID = UUID()
+                })
             }
             .preferredColorScheme(.dark)
         }

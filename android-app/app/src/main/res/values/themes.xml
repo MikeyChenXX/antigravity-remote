@@ -1,11 +1,20 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <style name="Theme.AntigravityRemote" parent="Theme.Material3.Dark.NoActionBar">
-        <item name="colorPrimary">@color/agy_primary</item>
+        <item name="colorPrimary">@color/agy_accent</item>
         <item name="colorOnPrimary">@color/agy_on_primary</item>
         <item name="colorSurface">@color/agy_surface</item>
         <item name="android:windowBackground">@color/agy_bg</item>
         <item name="android:statusBarColor">@color/agy_bg</item>
         <item name="android:navigationBarColor">@color/agy_bg</item>
+        <item name="bottomSheetDialogTheme">@style/ThemeOverlay.AntigravityRemote.BottomSheet</item>
+    </style>
+
+    <style name="ThemeOverlay.AntigravityRemote.BottomSheet" parent="ThemeOverlay.Material3.BottomSheetDialog">
+        <item name="bottomSheetStyle">@style/Widget.AntigravityRemote.BottomSheet</item>
+    </style>
+
+    <style name="Widget.AntigravityRemote.BottomSheet" parent="Widget.Material3.BottomSheet.Modal">
+        <item name="backgroundTint">@android:color/transparent</item>
     </style>
 </resources>

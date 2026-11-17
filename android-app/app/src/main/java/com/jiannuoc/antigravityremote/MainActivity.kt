@@ -55,6 +55,8 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.widget.NestedScrollView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.ProcessLifecycleOwner
 import androidx.lifecycle.lifecycleScope
 import androidx.webkit.ProxyConfig
 import androidx.webkit.ProxyController
@@ -356,9 +358,15 @@ class MainActivity : AppCompatActivity() {
         lastStoppedAtMs = SystemClock.elapsedRealtime()
         pauseJob?.cancel()
         pauseJob = lifecycleScope.launch {
-            delay(60_000L)
-            TunnelRepository.pauseForBackground()
-            isPausedForBg = true
+            while (true) {
+                delay(60_000L)
+                if (ProcessLifecycleOwner.get().lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+                    continue
+                }
+                TunnelRepository.pauseForBackground()
+                isPausedForBg = true
+                break
+            }
         }
     }
 
@@ -3978,6 +3986,16 @@ class MainActivity : AppCompatActivity() {
             body.addView(pillAction("撤回上一条消息重编", R.drawable.bg_pill_surface2, R.color.agy_text_2, 0f, 0) {
                 activeSheet?.dismiss()
                 AgyWebBridge.undoLastUserMessage(webView)
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(8) }
+            })
+
+            body.addView(pillAction("只读会话查看器 (POC)", R.drawable.bg_pill_surface2, R.color.agy_text_2, 0f, 0) {
+                activeSheet?.dismiss()
+                startActivity(Intent(this@MainActivity, PhaseOneActivity::class.java))
             }.apply {
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,

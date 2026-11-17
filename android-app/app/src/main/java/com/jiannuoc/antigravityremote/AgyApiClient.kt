@@ -743,7 +743,7 @@ object AgyApiClient {
         return code to readConnBody(conn, code)
     }
 
-    private fun openConnection(state: TunnelState, method: String, pathAndQuery: String): HttpURLConnection {
+    internal fun openConnection(state: TunnelState, method: String, pathAndQuery: String): HttpURLConnection {
         check(state.socksPort > 0) { "WireGuard 隧道尚未启动" }
         val base = state.targetUrl.trimEnd('/')
         val path = if (pathAndQuery.startsWith("/")) pathAndQuery else "/$pathAndQuery"

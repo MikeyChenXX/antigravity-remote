@@ -51,6 +51,7 @@ data class TunnelState(
 object TunnelRepository {
     private val mutex = Mutex()
     private var manager: Manager? = null
+    @Volatile
     private var currentState = TunnelState()
 
     fun hasSavedConfig(context: Context): Boolean {
@@ -350,6 +351,8 @@ object TunnelRepository {
             currentState
         }
     }
+
+    fun snapshot(): TunnelState = currentState
 
     fun parseX509Certificates(pem: String): List<X509Certificate> {
         val clean = pem.trim()

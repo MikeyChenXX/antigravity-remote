@@ -7,6 +7,7 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Color
+import android.graphics.Typeface
 import android.net.Uri
 import android.net.http.SslError
 import android.os.Bundle
@@ -15,7 +16,12 @@ import android.provider.OpenableColumns
 import android.security.KeyChain
 import android.text.Editable
 import android.text.InputType
+import android.text.SpannableStringBuilder
+import android.text.Spanned
 import android.text.TextWatcher
+import android.text.style.BackgroundColorSpan
+import android.text.style.StyleSpan
+import android.text.style.TypefaceSpan
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -115,6 +121,17 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnCloseFindBar: TextView
 
     private lateinit var webView: WebView
+    private lateinit var nativeEmptyHomeView: NestedScrollView
+    private lateinit var emptyHomeTitle: TextView
+    private lateinit var emptyHomeSubtitle: TextView
+    private lateinit var emptyHomeSuggestionsContainer: LinearLayout
+    private lateinit var nativeChatScrollView: NestedScrollView
+    private lateinit var btnLoadOlderMessages: TextView
+    private lateinit var nativeChatTimelineContainer: LinearLayout
+    private lateinit var nativeStreamingFooter: LinearLayout
+    private lateinit var nativeStreamingStatusText: TextView
+    private lateinit var nativeLoadingStateCard: LinearLayout
+    private lateinit var nativeLoadingStateText: TextView
     private lateinit var streamLoadingBar: ProgressBar
     private lateinit var streamErrorCard: LinearLayout
     private lateinit var streamErrorMessage: TextView
@@ -196,6 +213,20 @@ class MainActivity : AppCompatActivity() {
 
     private var expandedRulePath: String? = null
     private var expandedRuleContent: String = ""
+
+    private var isDraftNewConversation = true
+    private var activeCascadeId = ""
+    private var activeConversationTitleHint = ""
+    private var optimisticPendingUserText: String? = null
+    private val expandedStepTurnIds = mutableSetOf<String>()
+    private var lastRenderedTimelineSignature = ""
+    private var isNearBottom = true
+    private var inChatSearchQuery = ""
+    private val inChatMatchTurnViews = mutableListOf<View>()
+    private var inChatCurrentMatchIdx = 0
+    private val projectBranchesMap = LinkedHashMap<String, List<String>>()
+    private val fetchingBranchesFor = mutableSetOf<String>()
+    private var remoteHomeDirPath = ""
 
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
     private var pendingCameraUri: Uri? = null
@@ -378,6 +409,17 @@ class MainActivity : AppCompatActivity() {
         btnCloseFindBar = findViewById(R.id.btnCloseFindBar)
 
         webView = findViewById(R.id.webView)
+        nativeEmptyHomeView = findViewById(R.id.nativeEmptyHomeView)
+        emptyHomeTitle = findViewById(R.id.emptyHomeTitle)
+        emptyHomeSubtitle = findViewById(R.id.emptyHomeSubtitle)
+        emptyHomeSuggestionsContainer = findViewById(R.id.emptyHomeSuggestionsContainer)
+        nativeChatScrollView = findViewById(R.id.nativeChatScrollView)
+        btnLoadOlderMessages = findViewById(R.id.btnLoadOlderMessages)
+        nativeChatTimelineContainer = findViewById(R.id.nativeChatTimelineContainer)
+        nativeStreamingFooter = findViewById(R.id.nativeStreamingFooter)
+        nativeStreamingStatusText = findViewById(R.id.nativeStreamingStatusText)
+        nativeLoadingStateCard = findViewById(R.id.nativeLoadingStateCard)
+        nativeLoadingStateText = findViewById(R.id.nativeLoadingStateText)
         streamLoadingBar = findViewById(R.id.streamLoadingBar)
         streamErrorCard = findViewById(R.id.streamErrorCard)
         streamErrorMessage = findViewById(R.id.streamErrorMessage)
@@ -451,7 +493,6 @@ class MainActivity : AppCompatActivity() {
                     rootContainer.isDrawerOpen -> closeDrawer()
                     inChatFindBar.visibility == View.VISIBLE -> closeFindBar()
                     attachTrayGrid.visibility == View.VISIBLE -> attachTrayGrid.visibility = View.GONE
-                    workspaceScreen.visibility == View.VISIBLE && webView.canGoBack() -> webView.goBack()
                     else -> {
                         isEnabled = false
                         onBackPressedDispatcher.onBackPressed()
@@ -588,30 +629,39 @@ class MainActivity : AppCompatActivity() {
         }
         btnErrorSwitchPc.setOnClickListener { showPcSwitcherSheet() }
 
-        // In-chat find bar
-        webView.setFindListener { activeOrdinal, count, _ ->
-            inChatFindCount.text = if (count > 0) "${activeOrdinal + 1}/$count" else "0/0"
+        // Native chat scroller & load-older-messages trigger
+        nativeChatScrollView.setOnScrollChangeListener(
+            NestedScrollView.OnScrollChangeListener { v, _, scrollY, _, _ ->
+                val child = v.getChildAt(0)
+                if (child != null) {
+                    val dist = child.height - (v.height + scrollY)
+                    isNearBottom = dist <= dp(96)
+                }
+            }
+        )
+        btnLoadOlderMessages.setOnClickListener {
+            AgyWebBridge.loadOlderMessages(webView)
+            showToast("正在加载更早的消息记录...")
         }
+
+        // Native In-chat find bar
         inChatFindInput.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
             override fun afterTextChanged(s: Editable?) {
-                val q = s?.toString().orEmpty()
-                if (q.isEmpty()) {
-                    webView.clearMatches()
-                    inChatFindCount.text = "0/0"
-                } else {
-                    webView.findAllAsync(q)
-                }
+                inChatSearchQuery = s?.toString().orEmpty()
+                inChatCurrentMatchIdx = 0
+                renderNativeMiddleArea(force = true)
+                jumpToFindMatch(0)
             }
         })
         inChatFindInput.setOnEditorActionListener { _, actionId, _ ->
             if (actionId == EditorInfo.IME_ACTION_SEARCH) {
-                webView.findNext(true)
+                jumpToNextFindMatch()
                 true
             } else false
         }
-        btnFindNext.setOnClickListener { webView.findNext(true) }
+        btnFindNext.setOnClickListener { jumpToNextFindMatch() }
         btnCloseFindBar.setOnClickListener { closeFindBar() }
 
         // Adapted Native Composer controls (Project/Branch, Dynamic Model/Effort/Agent, Approval Policy)
@@ -683,17 +733,20 @@ class MainActivity : AppCompatActivity() {
             allowFileAccess = false
             allowContentAccess = true
             useWideViewPort = true
-            loadWithOverviewMode = true
-            setSupportZoom(true)
-            builtInZoomControls = true
+            loadWithOverviewMode = false
+            userAgentString = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+            setSupportZoom(false)
+            builtInZoomControls = false
             displayZoomControls = false
             mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
             setSupportMultipleWindows(false)
         }
+        webView.setInitialScale(100)
         if (WebViewFeature.isFeatureSupported(WebViewFeature.ALGORITHMIC_DARKENING)) {
             WebSettingsCompat.setAlgorithmicDarkeningAllowed(webView.settings, false)
         }
 
+        AgyWebBridge.installDocumentStart(webView)
         webView.addJavascriptInterface(webBridge, AgyWebBridge.BRIDGE_NAME)
 
         webView.webViewClient = object : WebViewClient() {
@@ -865,6 +918,7 @@ class MainActivity : AppCompatActivity() {
         workspaceScreen.visibility = View.VISIBLE
         renderWorkspaceHeader()
         renderComposerState()
+        renderNativeMiddleArea(force = true)
 
         try {
             ensureWebViewProxy(state.socksPort)
@@ -931,18 +985,57 @@ class MainActivity : AppCompatActivity() {
             AgyApiClient.fetchSidecars(currentState).onSuccess { list ->
                 remoteSidecars = list
             }
+            AgyApiClient.fetchLocalUserInfo(currentState).onSuccess { info ->
+                if (info.homeDirPath.isNotBlank()) {
+                    remoteHomeDirPath = info.homeDirPath
+                }
+            }
             AgyApiClient.getSignInStatus(currentState).onSuccess { status ->
                 cachedGoogleSignedIn = status.signedIn
+                if (status.needsSignIn && bridgeSnapshot.blocker == null) {
+                    showToast("桌面端 Google 账号未登录，请在右上角电脑面板重新授权")
+                }
             }
             isSyncingModels = false
             AgyWebBridge.refreshSnapshot(webView)
+            ensureGitBranchesFetched()
             renderWorkspaceHeader()
             renderComposerState()
+            renderNativeMiddleArea()
             if (forceToast) {
                 val count = availableModels().size
                 showToast(if (count > 0) "已同步桌面端 $count 个可用模型" else "已刷新桌面端连接状态")
             }
             onDone?.invoke()
+        }
+    }
+
+    private fun ensureGitBranchesFetched() {
+        if (!currentState.isRunning || currentState.socksPort <= 0) return
+        val candidates = mergedProjects().filter { it.path.isNotBlank() }
+        for (proj in candidates) {
+            val key = proj.path.trim().lowercase()
+            if (projectBranchesMap.containsKey(key) || !fetchingBranchesFor.add(key)) continue
+            lifecycleScope.launch {
+                try {
+                    AgyApiClient.fetchGitBranches(currentState, proj.path).onSuccess { branches ->
+                        if (branches.isNotEmpty()) {
+                            projectBranchesMap[key] = branches
+                            if (draftNewConvProjectPath.equals(proj.path, ignoreCase = true) &&
+                                (draftNewConvBranch.isBlank() || !branches.contains(draftNewConvBranch))
+                            ) {
+                                draftNewConvBranch = branches.first()
+                            }
+                            renderComposerState()
+                            if (rootContainer.isDrawerOpen && activeDrawerSubView == null) {
+                                renderDrawerRoot()
+                            }
+                        }
+                    }
+                } finally {
+                    fetchingBranchesFor.remove(key)
+                }
+            }
         }
     }
 
@@ -972,6 +1065,27 @@ class MainActivity : AppCompatActivity() {
 
     private fun applyBridgeSnapshot(snap: WebBridgeSnapshot) {
         bridgeSnapshot = snap
+
+        if (snap.homeDir.isNotBlank() && remoteHomeDirPath.isBlank()) {
+            remoteHomeDirPath = snap.homeDir
+        }
+        if (snap.cascadeId.isNotBlank()) {
+            activeCascadeId = snap.cascadeId
+            isDraftNewConversation = false
+            activeConversationTitleHint = ""
+        } else if (snap.turns.isNotEmpty() || snap.userMessageCount > 0) {
+            isDraftNewConversation = false
+        }
+        val pendingText = optimisticPendingUserText
+        if (pendingText != null) {
+            val headNeedle = pendingText.trim().take(24)
+            val committed = snap.turns.any {
+                it.role == "user" && (headNeedle.isEmpty() || it.text.contains(headNeedle))
+            }
+            if (committed || (snap.cascadeId.isNotBlank() && snap.turns.isNotEmpty())) {
+                optimisticPendingUserText = null
+            }
+        }
 
         if (snap.modelsFromStore.isNotEmpty() && remoteUserStatus?.models.isNullOrEmpty()) {
             reconcileSelectedModel(snap.modelsFromStore)
@@ -1006,9 +1120,11 @@ class MainActivity : AppCompatActivity() {
             }?.let { selectedAgentId = it.id }
         }
 
+        ensureGitBranchesFetched()
         renderWorkspaceHeader()
         renderApprovalDock()
         renderComposerState()
+        renderNativeMiddleArea()
         if (rootContainer.isDrawerOpen && activeDrawerSubView == null) {
             renderDrawerMeta()
             renderDrawerRoot()
@@ -1016,8 +1132,13 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun isNewConversationContext(): Boolean {
+        if (optimisticPendingUserText != null) return false
+        if (isDraftNewConversation) return true
         val r = bridgeSnapshot.route
-        return r == "/" || r.startsWith("/?") || bridgeSnapshot.userMessageCount == 0
+        return (r == "/" || r.startsWith("/?")) &&
+            bridgeSnapshot.turns.isEmpty() &&
+            bridgeSnapshot.userMessageCount == 0 &&
+            !bridgeSnapshot.isConversationLoading
     }
 
     private fun mergedProjects(): List<WebProjectSummary> {
@@ -1026,19 +1147,36 @@ class MainActivity : AppCompatActivity() {
             val cleanPath = path.trim()
             val cleanName = name.ifBlank { cleanPath.substringAfterLast('\\').substringAfterLast('/') }
             if (cleanName.isBlank() && cleanPath.isBlank()) return
+            if (cleanName == "outside-of-project" || cleanPath == "outside-of-project") return
+
             val key = (cleanPath.ifBlank { cleanName }).lowercase()
-            val prev = map[key]
+            var existingKey: String? = if (map.containsKey(key)) key else null
+            if (existingKey == null && cleanPath.isBlank()) {
+                existingKey = map.entries.firstOrNull {
+                    it.value.name.equals(cleanName, ignoreCase = true)
+                }?.key
+            } else if (existingKey == null && cleanPath.isNotBlank() && map.containsKey(cleanName.lowercase())) {
+                val moved = map.remove(cleanName.lowercase())
+                if (moved != null) {
+                    map[key] = moved.copy(id = cleanPath, path = cleanPath)
+                    existingKey = key
+                }
+            }
+
+            val cachedBranches = if (cleanPath.isNotBlank()) projectBranchesMap[cleanPath.lowercase()].orEmpty() else emptyList()
+            val prev = existingKey?.let { map[it] }
             if (prev == null) {
                 map[key] = WebProjectSummary(
                     id = cleanPath.ifBlank { cleanName },
                     name = cleanName,
                     path = cleanPath,
-                    branches = branches.ifEmpty { listOf("main") }
+                    branches = (cachedBranches + branches).distinct().ifEmpty { listOf("main") }
                 )
             } else {
-                val mergedBranches = (prev.branches + branches).distinct()
-                map[key] = prev.copy(
+                val mergedBranches = (cachedBranches + prev.branches + branches).distinct()
+                map[existingKey!!] = prev.copy(
                     path = prev.path.ifBlank { cleanPath },
+                    name = prev.name.ifBlank { cleanName },
                     branches = mergedBranches.ifEmpty { listOf("main") }
                 )
             }
@@ -1113,17 +1251,32 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun renderWorkspaceHeader() {
-        headerSessionTitle.text = bridgeSnapshot.title.ifBlank { "Antigravity 会话" }
-
-        val activeProj = mergedProjects().firstOrNull {
-            it.path.equals(bridgeSnapshot.workspace, ignoreCase = true) ||
-                it.name.equals(bridgeSnapshot.workspace, ignoreCase = true)
+        val matchedConv = bridgeSnapshot.conversations.firstOrNull {
+            it.active || (activeCascadeId.isNotBlank() && it.id == activeCascadeId)
         }
-        val projDisplay = activeProj?.name ?: bridgeSnapshot.workspace.substringAfterLast('\\').substringAfterLast('/')
+        val activeProj = mergedProjects().firstOrNull {
+            val ws = bridgeSnapshot.workspace.ifBlank { draftNewConvProjectPath }
+            it.path.equals(ws, ignoreCase = true) || it.name.equals(ws, ignoreCase = true)
+        }
+        val projDisplay = activeProj?.name
+            ?: matchedConv?.projectName?.takeIf { it.isNotBlank() }
+            ?: bridgeSnapshot.workspace.substringAfterLast('\\').substringAfterLast('/')
+
+        headerSessionTitle.text = if (isDraftNewConversation && optimisticPendingUserText == null) {
+            if (projDisplay.isNotBlank()) "新对话 · $projDisplay" else "Antigravity 会话"
+        } else {
+            bridgeSnapshot.title.takeIf { it.isNotBlank() && it != "Antigravity" }
+                ?: matchedConv?.title?.takeIf { it.isNotBlank() }
+                ?: activeConversationTitleHint.ifBlank { "Antigravity 会话" }
+        }
+
         val statusLabel = pcStatusLabel()
+        val branchDisplay = bridgeSnapshot.branch.ifBlank {
+            if (projDisplay.isNotBlank()) draftNewConvBranch else ""
+        }
         headerWorkspaceSubtitle.text = when {
-            projDisplay.isNotBlank() && bridgeSnapshot.branch.isNotBlank() ->
-                "$projDisplay · ${bridgeSnapshot.branch} · $statusLabel"
+            projDisplay.isNotBlank() && branchDisplay.isNotBlank() ->
+                "$projDisplay · $branchDisplay · $statusLabel"
             projDisplay.isNotBlank() ->
                 "$projDisplay · $statusLabel"
             else ->
@@ -1252,8 +1405,782 @@ class MainActivity : AppCompatActivity() {
         composerEditText.setText("")
         selectedChips.clear()
         attachTrayGrid.visibility = View.GONE
+        optimisticPendingUserText = payload
+        isDraftNewConversation = false
+        isNearBottom = true
+        renderWorkspaceHeader()
         renderComposerState()
+        renderNativeMiddleArea(force = true)
         AgyWebBridge.sendMessage(webView, payload)
+    }
+
+    // ================= 100% NATIVE CENTER CONVERSATION & WELCOME RENDERER =================
+    private fun renderNativeMiddleArea(force: Boolean = false) {
+        val hasTurns = bridgeSnapshot.turns.isNotEmpty()
+        val hasPending = !optimisticPendingUserText.isNullOrBlank()
+        val showEmpty = !hasPending && (
+            isDraftNewConversation ||
+                (!hasTurns && !bridgeSnapshot.isConversationLoading && activeCascadeId.isBlank())
+            )
+        val showLoading = !showEmpty && !hasTurns && !hasPending
+
+        if (showEmpty) {
+            nativeEmptyHomeView.visibility = View.VISIBLE
+            nativeChatScrollView.visibility = View.GONE
+            nativeLoadingStateCard.visibility = View.GONE
+            renderNativeEmptyHome()
+            return
+        }
+
+        if (showLoading) {
+            nativeEmptyHomeView.visibility = View.GONE
+            nativeChatScrollView.visibility = View.GONE
+            nativeLoadingStateCard.visibility = View.VISIBLE
+            nativeLoadingStateText.text = if (activeConversationTitleHint.isNotBlank()) {
+                "正在同步「${activeConversationTitleHint.take(18)}」..."
+            } else {
+                "正在同步对话记录..."
+            }
+            return
+        }
+
+        nativeEmptyHomeView.visibility = View.GONE
+        nativeLoadingStateCard.visibility = View.GONE
+        nativeChatScrollView.visibility = View.VISIBLE
+        btnLoadOlderMessages.visibility = if (bridgeSnapshot.hasOlderMessages) View.VISIBLE else View.GONE
+
+        val isStreamingNow = bridgeSnapshot.streaming || hasPending
+        nativeStreamingFooter.visibility = if (isStreamingNow) View.VISIBLE else View.GONE
+        nativeStreamingStatusText.text = if (hasPending && !bridgeSnapshot.streaming) {
+            "正在发送至桌面端..."
+        } else {
+            "正在思考与生成回复..."
+        }
+
+        val sigBuilder = StringBuilder()
+        sigBuilder.append(bridgeSnapshot.cascadeId).append('|')
+            .append(bridgeSnapshot.turns.size).append('|')
+            .append(optimisticPendingUserText.orEmpty()).append('|')
+            .append(inChatSearchQuery).append('|')
+            .append(expandedStepTurnIds.sorted().joinToString(",")).append('|')
+            .append(bridgeSnapshot.streaming).append('|')
+            .append(bridgeSnapshot.activeModel).append('|')
+            .append(selectedAgentId)
+        for (t in bridgeSnapshot.turns) {
+            sigBuilder.append('#').append(t.id).append(':').append(t.text.length).append(':')
+                .append(t.steps.size).append(':').append(t.blocks.size).append(':')
+                .append(t.artifacts.size).append(':').append(t.queued)
+        }
+        val sig = sigBuilder.toString()
+        if (!force && sig == lastRenderedTimelineSignature) {
+            return
+        }
+        lastRenderedTimelineSignature = sig
+
+        nativeChatTimelineContainer.removeAllViews()
+        inChatMatchTurnViews.clear()
+        val kw = inChatSearchQuery.trim()
+        val kwLower = kw.lowercase()
+        val modelMetaLabel = activeModelGroup()?.label ?: selectedModelLabel.ifBlank { "Antigravity" }
+        val agObj = allAvailableAgents().firstOrNull { it.id == selectedAgentId }
+        val agentSuffix = if (agObj != null && agObj.id != "default") agObj.name else modelMetaLabel
+
+        for (turn in bridgeSnapshot.turns) {
+            val turnView = if (turn.role == "user") {
+                buildNativeUserTurnView(turn, kw)
+            } else {
+                buildNativeAssistantTurnView(turn, agentSuffix, kw)
+            }
+            if (kwLower.isNotEmpty() && turn.text.lowercase().contains(kwLower)) {
+                inChatMatchTurnViews.add(turnView)
+            }
+            nativeChatTimelineContainer.addView(turnView)
+        }
+
+        val pending = optimisticPendingUserText
+        if (!pending.isNullOrBlank()) {
+            val optTurn = WebConversationTurn(
+                id = "optimistic-user",
+                role = "user",
+                text = pending,
+                time = "发送中",
+                userTurnIndex = -1
+            )
+            nativeChatTimelineContainer.addView(buildNativeUserTurnView(optTurn, kw, optimistic = true))
+        }
+
+        inChatFindCount.text = if (kwLower.isEmpty()) "0 处" else "${inChatMatchTurnViews.size} 处"
+
+        if (isNearBottom && kwLower.isEmpty()) {
+            nativeChatScrollView.post {
+                nativeChatScrollView.fullScroll(View.FOCUS_DOWN)
+            }
+        }
+    }
+
+    private fun renderNativeEmptyHome() {
+        emptyHomeTitle.text = "今天准备构建什么？"
+        val projs = mergedProjects()
+        val boundProj = projs.firstOrNull {
+            it.path.equals(draftNewConvProjectPath, ignoreCase = true) ||
+                it.name.equals(draftNewConvProjectPath, ignoreCase = true)
+        }
+        emptyHomeSubtitle.text = if (boundProj != null) {
+            val br = draftNewConvBranch.ifBlank { boundProj.branches.firstOrNull() ?: "main" }
+            "将在 ${boundProj.name} ($br) 上启动新对话"
+        } else {
+            "独立对话 · 不绑定工作区目录"
+        }
+
+        emptyHomeSuggestionsContainer.removeAllViews()
+        val suggestions = listOf(
+            "梳理当前项目的未提交改动并生成审查清单",
+            "排查当前仓库中的编译或运行时问题并修复",
+            "/plan 规划新功能实现步骤与验证方案"
+        )
+        for (sg in suggestions) {
+            emptyHomeSuggestionsContainer.addView(TextView(this).apply {
+                text = sg
+                setBackgroundResource(R.drawable.bg_card_24)
+                setTextColor(getColor(R.color.agy_text_2))
+                textSize = 12.5f
+                setPadding(dp(14), dp(11), dp(14), dp(11))
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(8) }
+                setOnClickListener {
+                    composerEditText.setText(sg)
+                    composerEditText.setSelection(sg.length)
+                    composerEditText.requestFocus()
+                }
+            })
+        }
+
+        if (projs.isNotEmpty()) {
+            emptyHomeSuggestionsContainer.addView(TextView(this).apply {
+                text = "快速切换绑定项目："
+                setTextColor(getColor(R.color.agy_text_muted))
+                textSize = 11.5f
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(16); bottomMargin = dp(6) }
+            })
+            val hScroll = HorizontalScrollView(this).apply {
+                isHorizontalScrollBarEnabled = false
+            }
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+            }
+            row.addView(TextView(this).apply {
+                val active = boundProj == null
+                text = "独立对话"
+                setBackgroundResource(if (active) R.drawable.bg_pill_accent_soft else R.drawable.bg_pill_surface)
+                setTextColor(getColor(if (active) R.color.agy_accent_text else R.color.agy_text_2))
+                textSize = 11.5f
+                if (active) setTypeface(typeface, Typeface.BOLD)
+                setPadding(dp(12), dp(6), dp(12), dp(6))
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { marginEnd = dp(6) }
+                setOnClickListener {
+                    startNewConversationAndClose("", "")
+                }
+            })
+            for (p in projs.take(8)) {
+                val active = boundProj?.id == p.id
+                row.addView(TextView(this).apply {
+                    text = p.name
+                    setBackgroundResource(if (active) R.drawable.bg_pill_accent_soft else R.drawable.bg_pill_surface)
+                    setTextColor(getColor(if (active) R.color.agy_accent_text else R.color.agy_text_2))
+                    textSize = 11.5f
+                    if (active) setTypeface(typeface, Typeface.BOLD)
+                    setPadding(dp(12), dp(6), dp(12), dp(6))
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply { marginEnd = dp(6) }
+                    setOnClickListener {
+                        startNewConversationAndClose(p.path.ifBlank { p.name }, p.branches.firstOrNull() ?: "main")
+                    }
+                })
+            }
+            hScroll.addView(row)
+            emptyHomeSuggestionsContainer.addView(hScroll)
+        }
+    }
+
+    private fun buildNativeUserTurnView(
+        turn: WebConversationTurn,
+        query: String,
+        optimistic: Boolean = false
+    ): View {
+        val wrapper = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.END
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(10); bottomMargin = dp(4) }
+        }
+
+        val maxBubbleW = (resources.displayMetrics.widthPixels * 0.84f).toInt()
+        val bubble = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundResource(R.drawable.bg_user_bubble)
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { marginStart = dp(44) }
+        }
+
+        if (turn.chips.isNotEmpty()) {
+            val chipText = TextView(this).apply {
+                text = turn.chips.joinToString("  ")
+                setTextColor(0xFFE0ECFF.toInt())
+                textSize = 11f
+                typeface = Typeface.MONOSPACE
+                maxWidth = maxBubbleW
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = dp(4) }
+            }
+            bubble.addView(chipText)
+        }
+
+        val bodyTv = TextView(this).apply {
+            text = formatUserHighlight(turn.text, query)
+            setTextColor(Color.WHITE)
+            textSize = 14f
+            setLineSpacing(dp(2).toFloat(), 1.0f)
+            setTextIsSelectable(true)
+            maxWidth = maxBubbleW
+        }
+        bubble.addView(bodyTv)
+        wrapper.addView(bubble)
+
+        val actionRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL or Gravity.END
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(5); marginEnd = dp(4) }
+        }
+        if (turn.queued) {
+            actionRow.addView(TextView(this).apply {
+                text = "排队中"
+                setBackgroundResource(R.drawable.bg_pill_amber)
+                setTextColor(Color.WHITE)
+                textSize = 10f
+                setPadding(dp(7), dp(2), dp(7), dp(2))
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { marginEnd = dp(6) }
+            })
+        }
+        if (!optimistic && turn.userTurnIndex >= 0) {
+            actionRow.addView(TextView(this).apply {
+                text = "撤回重编"
+                setBackgroundResource(R.drawable.bg_pill_surface)
+                setTextColor(getColor(R.color.agy_text_muted))
+                textSize = 10.5f
+                setPadding(dp(9), dp(3), dp(9), dp(3))
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { marginEnd = dp(6) }
+                setOnClickListener {
+                    composerEditText.setText(turn.text)
+                    composerEditText.setSelection(turn.text.length)
+                    composerEditText.requestFocus()
+                    AgyWebBridge.undoTurnAt(webView, turn.userTurnIndex)
+                    showToast("已撤回至输入框，可修改后重新发送")
+                }
+            })
+        }
+        actionRow.addView(TextView(this).apply {
+            text = "复制"
+            setBackgroundResource(R.drawable.bg_pill_surface)
+            setTextColor(getColor(R.color.agy_text_muted))
+            textSize = 10.5f
+            setPadding(dp(9), dp(3), dp(9), dp(3))
+            setOnClickListener {
+                copyTextToClipboard("Antigravity User Message", turn.text, "已复制消息全文")
+            }
+        })
+        if (turn.time.isNotBlank()) {
+            actionRow.addView(TextView(this).apply {
+                text = turn.time
+                setTextColor(getColor(R.color.agy_text_muted))
+                textSize = 10f
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { marginStart = dp(6) }
+            })
+        }
+        wrapper.addView(actionRow)
+        return wrapper
+    }
+
+    private fun buildNativeAssistantTurnView(
+        turn: WebConversationTurn,
+        metaModelLabel: String,
+        query: String
+    ): View {
+        val wrapper = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(8); bottomMargin = dp(10) }
+        }
+
+        // 1. Collapsible Steps & Thinking Card
+        if (turn.steps.isNotEmpty()) {
+            val isExpanded = expandedStepTurnIds.contains(turn.id)
+            val stepCard = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setBackgroundResource(R.drawable.bg_step_card)
+                setPadding(dp(12), dp(9), dp(12), dp(9))
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = dp(8) }
+            }
+            val latestRunning = turn.steps.lastOrNull { !it.done }?.title
+            val hdrLabel = if (!latestRunning.isNullOrBlank()) {
+                "$latestRunning · 共 ${turn.steps.size} 步"
+            } else {
+                "思考与执行过程 · ${turn.steps.size} 步"
+            }
+            val hdrRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setOnClickListener {
+                    if (!expandedStepTurnIds.add(turn.id)) {
+                        expandedStepTurnIds.remove(turn.id)
+                    }
+                    renderNativeMiddleArea(force = true)
+                }
+            }
+            hdrRow.addView(TextView(this).apply {
+                text = "●  $hdrLabel"
+                setTextColor(getColor(R.color.agy_accent_text))
+                textSize = 12f
+                setTypeface(typeface, Typeface.BOLD)
+                maxLines = 1
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            })
+            hdrRow.addView(TextView(this).apply {
+                text = if (isExpanded) "▾" else "▸"
+                setTextColor(getColor(R.color.agy_text_muted))
+                textSize = 12f
+            })
+            stepCard.addView(hdrRow)
+
+            if (isExpanded) {
+                for (st in turn.steps) {
+                    val sRow = LinearLayout(this).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.TOP
+                        layoutParams = LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.MATCH_PARENT,
+                            LinearLayout.LayoutParams.WRAP_CONTENT
+                        ).apply { topMargin = dp(6) }
+                    }
+                    sRow.addView(TextView(this).apply {
+                        text = if (st.done) "✓" else "●"
+                        setTextColor(getColor(if (st.done) R.color.agy_green else R.color.agy_accent))
+                        textSize = 11.5f
+                        setTypeface(typeface, Typeface.BOLD)
+                        layoutParams = LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.WRAP_CONTENT,
+                            LinearLayout.LayoutParams.WRAP_CONTENT
+                        ).apply { marginEnd = dp(7) }
+                    })
+                    val sCol = LinearLayout(this).apply {
+                        orientation = LinearLayout.VERTICAL
+                        layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                    }
+                    sCol.addView(TextView(this).apply {
+                        text = st.title
+                        setTextColor(getColor(R.color.agy_text))
+                        textSize = 12f
+                    })
+                    if (st.detail.isNotBlank()) {
+                        sCol.addView(TextView(this).apply {
+                            text = st.detail
+                            setTextColor(getColor(R.color.agy_text_muted))
+                            textSize = 11f
+                            typeface = Typeface.MONOSPACE
+                            maxLines = 2
+                        })
+                    }
+                    sRow.addView(sCol)
+                    stepCard.addView(sRow)
+                }
+            }
+            wrapper.addView(stepCard)
+        }
+
+        // 2. Native Structured Markdown Blocks
+        val blocks = if (turn.blocks.isNotEmpty()) turn.blocks else parseFallbackMarkdownBlocks(turn.text)
+        for (blk in blocks) {
+            when (blk.type) {
+                "heading" -> {
+                    wrapper.addView(TextView(this).apply {
+                        text = formatInlineSpannable(blk.text, query)
+                        setTextColor(getColor(R.color.agy_text))
+                        textSize = when {
+                            blk.level <= 1 -> 16.5f
+                            blk.level == 2 -> 15.2f
+                            else -> 14.2f
+                        }
+                        setTypeface(typeface, Typeface.BOLD)
+                        setTextIsSelectable(true)
+                        layoutParams = LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.MATCH_PARENT,
+                            LinearLayout.LayoutParams.WRAP_CONTENT
+                        ).apply { topMargin = dp(8); bottomMargin = dp(4) }
+                    })
+                }
+                "code" -> {
+                    val codeCard = LinearLayout(this).apply {
+                        orientation = LinearLayout.VERTICAL
+                        setBackgroundResource(R.drawable.bg_code_16)
+                        layoutParams = LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.MATCH_PARENT,
+                            LinearLayout.LayoutParams.WRAP_CONTENT
+                        ).apply { topMargin = dp(6); bottomMargin = dp(6) }
+                    }
+                    val topBar = LinearLayout(this).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        setPadding(dp(12), dp(7), dp(10), dp(4))
+                    }
+                    topBar.addView(TextView(this).apply {
+                        text = blk.lang.ifBlank { "code" }
+                        setTextColor(getColor(R.color.agy_text_muted))
+                        textSize = 10.5f
+                        typeface = Typeface.MONOSPACE
+                        layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                    })
+                    topBar.addView(TextView(this).apply {
+                        text = "复制代码"
+                        setBackgroundResource(R.drawable.bg_pill_surface)
+                        setTextColor(getColor(R.color.agy_accent_text))
+                        textSize = 10.5f
+                        setPadding(dp(9), dp(3), dp(9), dp(3))
+                        setOnClickListener {
+                            copyTextToClipboard("Code Snippet", blk.text, "已复制代码片段")
+                        }
+                    })
+                    codeCard.addView(topBar)
+
+                    val hScroll = HorizontalScrollView(this).apply {
+                        isHorizontalScrollBarEnabled = true
+                    }
+                    hScroll.addView(TextView(this).apply {
+                        text = formatUserHighlight(blk.text, query)
+                        setTextColor(getColor(R.color.agy_code_text))
+                        textSize = 12f
+                        typeface = Typeface.MONOSPACE
+                        setPadding(dp(12), dp(4), dp(12), dp(10))
+                        setTextIsSelectable(true)
+                    })
+                    codeCard.addView(hScroll)
+                    wrapper.addView(codeCard)
+                }
+                "list" -> {
+                    val listCol = LinearLayout(this).apply {
+                        orientation = LinearLayout.VERTICAL
+                        layoutParams = LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.MATCH_PARENT,
+                            LinearLayout.LayoutParams.WRAP_CONTENT
+                        ).apply { topMargin = dp(3); bottomMargin = dp(5) }
+                    }
+                    val items = if (blk.items.isNotEmpty()) blk.items else blk.text.lines().filter { it.isNotBlank() }
+                    items.forEachIndexed { idx, itText ->
+                        val prefix = if (blk.ordered) "${idx + 1}.  " else "•  "
+                        listCol.addView(TextView(this).apply {
+                            text = SpannableStringBuilder(prefix).append(formatInlineSpannable(itText, query))
+                            setTextColor(getColor(R.color.agy_text))
+                            textSize = 13.8f
+                            setLineSpacing(dp(3).toFloat(), 1.0f)
+                            setTextIsSelectable(true)
+                            setPadding(dp(4), dp(2), dp(2), dp(2))
+                        })
+                    }
+                    wrapper.addView(listCol)
+                }
+                "quote" -> {
+                    val qRow = LinearLayout(this).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        setBackgroundResource(R.drawable.bg_surface2_18)
+                        setPadding(dp(10), dp(8), dp(12), dp(8))
+                        layoutParams = LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.MATCH_PARENT,
+                            LinearLayout.LayoutParams.WRAP_CONTENT
+                        ).apply { topMargin = dp(5); bottomMargin = dp(5) }
+                    }
+                    qRow.addView(View(this).apply {
+                        setBackgroundColor(getColor(R.color.agy_accent))
+                        layoutParams = LinearLayout.LayoutParams(dp(3), LinearLayout.LayoutParams.MATCH_PARENT).apply {
+                            marginEnd = dp(9)
+                        }
+                    })
+                    qRow.addView(TextView(this).apply {
+                        text = formatInlineSpannable(blk.text, query)
+                        setTextColor(getColor(R.color.agy_text_2))
+                        textSize = 13f
+                        setLineSpacing(dp(3).toFloat(), 1.0f)
+                        setTextIsSelectable(true)
+                        layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                    })
+                    wrapper.addView(qRow)
+                }
+                else -> {
+                    wrapper.addView(TextView(this).apply {
+                        text = formatInlineSpannable(blk.text, query)
+                        setTextColor(getColor(R.color.agy_text))
+                        textSize = 14f
+                        setLineSpacing(dp(4).toFloat(), 1.0f)
+                        setTextIsSelectable(true)
+                        layoutParams = LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.MATCH_PARENT,
+                            LinearLayout.LayoutParams.WRAP_CONTENT
+                        ).apply { topMargin = dp(3); bottomMargin = dp(5) }
+                    })
+                }
+            }
+        }
+
+        // 3. Turn Artifacts / Sidecar Pills
+        if (turn.artifacts.isNotEmpty()) {
+            val hArts = HorizontalScrollView(this).apply {
+                isHorizontalScrollBarEnabled = false
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(6) }
+            }
+            val artRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            for (art in turn.artifacts) {
+                artRow.addView(TextView(this).apply {
+                    text = "${art.title}  ›"
+                    setBackgroundResource(R.drawable.bg_turn_artifact)
+                    setTextColor(getColor(R.color.agy_accent_text))
+                    textSize = 12f
+                    setTypeface(typeface, Typeface.BOLD)
+                    setPadding(dp(12), dp(7), dp(12), dp(7))
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply { marginEnd = dp(6) }
+                    setOnClickListener {
+                        showAuxPaneSheet(art.title)
+                    }
+                })
+            }
+            hArts.addView(artRow)
+            wrapper.addView(hArts)
+        }
+
+        // 4. Turn Footer Meta
+        val footerRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(6) }
+        }
+        footerRow.addView(TextView(this).apply {
+            val tm = if (turn.time.isNotBlank()) " · ${turn.time}" else ""
+            text = "Antigravity · $metaModelLabel$tm"
+            setTextColor(getColor(R.color.agy_text_muted))
+            textSize = 11f
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        if (turn.text.isNotBlank()) {
+            footerRow.addView(TextView(this).apply {
+                text = "复制全文"
+                setBackgroundResource(R.drawable.bg_pill_surface)
+                setTextColor(getColor(R.color.agy_text_muted))
+                textSize = 10.5f
+                setPadding(dp(9), dp(3), dp(9), dp(3))
+                setOnClickListener {
+                    copyTextToClipboard("Antigravity Reply", turn.text, "已复制回复全文")
+                }
+            })
+        }
+        wrapper.addView(footerRow)
+        return wrapper
+    }
+
+    private fun parseFallbackMarkdownBlocks(raw: String): List<WebContentBlock> {
+        val text = raw.replace("\r\n", "\n").trim()
+        if (text.isEmpty()) return emptyList()
+        val blocks = mutableListOf<WebContentBlock>()
+        val lines = text.split("\n")
+        val paraBuf = StringBuilder()
+        val listItems = mutableListOf<String>()
+        var listOrdered = false
+
+        fun flushPara() {
+            val s = paraBuf.toString().trim()
+            paraBuf.setLength(0)
+            if (s.isNotEmpty()) blocks.add(WebContentBlock("paragraph", s))
+        }
+
+        fun flushList() {
+            if (listItems.isNotEmpty()) {
+                blocks.add(WebContentBlock("list", listItems.joinToString("\n"), ordered = listOrdered, items = listItems.toList()))
+                listItems.clear()
+            }
+        }
+
+        var i = 0
+        while (i < lines.size) {
+            val line = lines[i]
+            val trimmed = line.trim()
+            if (trimmed.startsWith("```")) {
+                flushPara()
+                flushList()
+                val lang = trimmed.removePrefix("```").trim()
+                val codeBuf = StringBuilder()
+                i++
+                while (i < lines.size && !lines[i].trim().startsWith("```")) {
+                    if (codeBuf.isNotEmpty()) codeBuf.append('\n')
+                    codeBuf.append(lines[i])
+                    i++
+                }
+                blocks.add(WebContentBlock("code", codeBuf.toString(), lang = lang))
+                i++
+                continue
+            }
+            if (trimmed.isEmpty()) {
+                flushPara()
+                flushList()
+                i++
+                continue
+            }
+            val hdrMatch = Regex("^(#{1,6})\\s+(.+)$").matchEntire(trimmed)
+            if (hdrMatch != null) {
+                flushPara()
+                flushList()
+                blocks.add(WebContentBlock("heading", hdrMatch.groupValues[2].trim(), level = hdrMatch.groupValues[1].length))
+                i++
+                continue
+            }
+            if (trimmed.startsWith("> ")) {
+                flushPara()
+                flushList()
+                blocks.add(WebContentBlock("quote", trimmed.removePrefix("> ").trim()))
+                i++
+                continue
+            }
+            val ulMatch = Regex("^[-*]\\s+(.+)$").matchEntire(trimmed)
+            val olMatch = Regex("^\\d+\\.\\s+(.+)$").matchEntire(trimmed)
+            if (ulMatch != null || olMatch != null) {
+                flushPara()
+                val orderedNow = olMatch != null
+                if (listItems.isNotEmpty() && listOrdered != orderedNow) flushList()
+                listOrdered = orderedNow
+                listItems.add((ulMatch?.groupValues?.get(1) ?: olMatch!!.groupValues[1]).trim())
+                i++
+                continue
+            }
+            flushList()
+            if (paraBuf.isNotEmpty()) paraBuf.append('\n')
+            paraBuf.append(line)
+            i++
+        }
+        flushPara()
+        flushList()
+        return blocks
+    }
+
+    private fun formatInlineSpannable(raw: String, searchQuery: String): CharSequence {
+        val sb = SpannableStringBuilder()
+        var idx = 0
+        val tokenRe = Regex("`([^`]+)`|\\*\\*(.+?)\\*\\*")
+        for (m in tokenRe.findAll(raw)) {
+            if (m.range.first > idx) {
+                sb.append(raw.substring(idx, m.range.first))
+            }
+            val codeBody = m.groups[1]?.value
+            val boldBody = m.groups[2]?.value
+            val start = sb.length
+            if (codeBody != null) {
+                sb.append(codeBody)
+                sb.setSpan(BackgroundColorSpan(getColor(R.color.agy_surface_3)), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                sb.setSpan(TypefaceSpan("monospace"), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            } else if (boldBody != null) {
+                sb.append(boldBody)
+                sb.setSpan(StyleSpan(Typeface.BOLD), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            }
+            idx = m.range.last + 1
+        }
+        if (idx < raw.length) {
+            sb.append(raw.substring(idx))
+        }
+        applySearchHighlight(sb, searchQuery)
+        return sb
+    }
+
+    private fun formatUserHighlight(raw: String, searchQuery: String): CharSequence {
+        val clean = searchQuery.trim()
+        if (clean.isEmpty()) return raw
+        val sb = SpannableStringBuilder(raw)
+        applySearchHighlight(sb, clean)
+        return sb
+    }
+
+    private fun applySearchHighlight(sb: SpannableStringBuilder, searchQuery: String) {
+        val q = searchQuery.trim()
+        if (q.isEmpty()) return
+        val fullLower = sb.toString().lowercase()
+        val qLower = q.lowercase()
+        var pos = 0
+        while (pos < fullLower.length) {
+            val found = fullLower.indexOf(qLower, pos)
+            if (found < 0) break
+            sb.setSpan(BackgroundColorSpan(0xFFFEF08A.toInt()), found, found + qLower.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            pos = found + qLower.length
+        }
+    }
+
+    private fun jumpToNextFindMatch() {
+        if (inChatMatchTurnViews.isEmpty()) return
+        jumpToFindMatch((inChatCurrentMatchIdx + 1) % inChatMatchTurnViews.size)
+    }
+
+    private fun jumpToFindMatch(targetIdx: Int) {
+        if (inChatMatchTurnViews.isEmpty()) {
+            inChatFindCount.text = if (inChatSearchQuery.isBlank()) "0 处" else "0/0"
+            return
+        }
+        val safeIdx = targetIdx.coerceIn(0, inChatMatchTurnViews.size - 1)
+        inChatCurrentMatchIdx = safeIdx
+        inChatFindCount.text = "${safeIdx + 1}/${inChatMatchTurnViews.size}"
+        val targetView = inChatMatchTurnViews[safeIdx]
+        nativeChatScrollView.post {
+            nativeChatScrollView.smoothScrollTo(0, targetView.top)
+        }
+    }
+
+    private fun copyTextToClipboard(label: String, content: String, toastMsg: String) {
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        cm.setPrimaryClip(ClipData.newPlainText(label, content))
+        showToast(toastMsg)
     }
 
     private fun addComposerChip(chip: String) {
@@ -1834,9 +2761,10 @@ class MainActivity : AppCompatActivity() {
         isPinned: Boolean,
         indentDp: Int
     ): View {
+        val isActive = conv.active || (activeCascadeId.isNotBlank() && conv.id == activeCascadeId)
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundResource(if (conv.active) R.drawable.bg_pill_accent_soft else R.drawable.bg_surface2_18)
+            setBackgroundResource(if (isActive) R.drawable.bg_pill_accent_soft else R.drawable.bg_surface2_18)
             setPadding(dp(12), dp(9), dp(12), dp(9))
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
@@ -1846,25 +2774,38 @@ class MainActivity : AppCompatActivity() {
                 topMargin = dp(4)
             }
             setOnClickListener {
+                activeCascadeId = conv.id
+                activeConversationTitleHint = conv.title
+                isDraftNewConversation = false
+                optimisticPendingUserText = null
+                lastRenderedTimelineSignature = ""
+                if (conv.projectPath.isNotBlank()) draftNewConvProjectPath = conv.projectPath
+                if (conv.branch.isNotBlank()) draftNewConvBranch = conv.branch
                 closeDrawer()
-                AgyWebBridge.openConversation(webView, conv.href)
+                renderWorkspaceHeader()
+                renderComposerState()
+                renderNativeMiddleArea(force = true)
+                AgyWebBridge.openConversation(webView, conv.id, conv.href)
             }
         }
         row.addView(TextView(this).apply {
             val prefix = when {
                 conv.unread -> "● "
-                isPinned -> "[置顶] "
+                isPinned || conv.pinned -> "[置顶] "
                 else -> ""
             }
             text = prefix + conv.title
-            setTextColor(getColor(if (conv.active) R.color.agy_accent_text else R.color.agy_text))
+            setTextColor(getColor(if (isActive) R.color.agy_accent_text else R.color.agy_text))
             textSize = 12f
-            if (conv.active) setTypeface(typeface, android.graphics.Typeface.BOLD)
+            if (isActive) setTypeface(typeface, android.graphics.Typeface.BOLD)
             maxLines = 1
         })
-        if (conv.branch.isNotBlank()) {
+        if (conv.branch.isNotBlank() || conv.updatedTime.isNotBlank()) {
             row.addView(TextView(this).apply {
-                text = "分支：${conv.branch}"
+                text = listOfNotNull(
+                    conv.branch.takeIf { it.isNotBlank() }?.let { "分支：$it" },
+                    conv.updatedTime.takeIf { it.isNotBlank() }
+                ).joinToString(" · ")
                 setTextColor(getColor(R.color.agy_text_muted))
                 textSize = 10.5f
                 typeface = android.graphics.Typeface.MONOSPACE
@@ -1879,12 +2820,19 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun startNewConversationAndClose(workspacePath: String, branch: String) {
+        isDraftNewConversation = true
+        activeCascadeId = ""
+        activeConversationTitleHint = ""
+        optimisticPendingUserText = null
+        lastRenderedTimelineSignature = ""
         draftNewConvProjectPath = workspacePath
-        draftNewConvBranch = branch
+        draftNewConvBranch = branch.ifBlank { "main" }
         closeDrawer()
         val agentArg = if (selectedAgentId == "default") "" else selectedAgentId
-        AgyWebBridge.startNewConversation(webView, workspacePath, branch, agentArg)
+        AgyWebBridge.startNewConversation(webView, workspacePath, draftNewConvBranch, agentArg)
+        renderWorkspaceHeader()
         renderComposerState()
+        renderNativeMiddleArea(force = true)
     }
 
     private fun renderDrawerSubView() {
@@ -1898,7 +2846,7 @@ class MainActivity : AppCompatActivity() {
             })
             drawerSubContainer.addView(pillAction("打开桌面端自动化管理页", R.drawable.bg_pill_surface2, R.color.agy_text, 0f, 0) {
                 closeDrawer()
-                AgyWebBridge.openConversation(webView, "/automations")
+                openDedicatedWebSheet("定时自动化管理", "/automations")
             }.apply {
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
@@ -2053,7 +3001,7 @@ class MainActivity : AppCompatActivity() {
 
         drawerSubContainer.addView(pillAction("打开桌面端技能、插件与个性化设置", R.drawable.bg_pill_surface2, R.color.agy_text, 0f, 0) {
             closeDrawer()
-            AgyWebBridge.openConversation(webView, "/settings?settingsScreen=Customizations")
+            openDedicatedWebSheet("技能、插件与个性化设置", "/settings?settingsScreen=Customizations")
         }.apply {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
@@ -2627,7 +3575,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun showRemoteFolderPickerSheet(initialDir: String = "D:\\") {
+    private fun showRemoteFolderPickerSheet(initialDir: String = remoteHomeDirPath.ifBlank { "D:\\" }) {
         showRoundedBottomSheet("打开电脑项目目录") { body ->
             val pathInput = EditText(this).apply {
                 hint = "输入电脑工作区路径（例如 d:\\Project）"
@@ -2797,7 +3745,7 @@ class MainActivity : AppCompatActivity() {
                 setPadding(dp(10), dp(5), dp(10), dp(5))
                 setOnClickListener {
                     activeSheet?.dismiss()
-                    AgyWebBridge.openConversation(webView, "/__agy/signin")
+                    openDedicatedWebSheet("桌面端 Google 账号授权", "/__agy/signin")
                 }
             })
             accountCard.addView(gRow)
@@ -3305,11 +4253,17 @@ class MainActivity : AppCompatActivity() {
                         layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
                     })
                     sRow.addView(TextView(this).apply {
-                        text = if (sc.active) "运行中" else "空闲"
+                        text = if (sc.active) "打开视图 ›" else "空闲"
                         setBackgroundResource(if (sc.active) R.drawable.bg_pill_green_soft else R.drawable.bg_pill_surface)
                         setTextColor(getColor(if (sc.active) R.color.agy_green else R.color.agy_text_muted))
                         textSize = 10.5f
                         setPadding(dp(8), dp(3), dp(8), dp(3))
+                        if (sc.active && sc.port > 0) {
+                            setOnClickListener {
+                                activeSheet?.dismiss()
+                                openDedicatedWebSheet(sc.name, "/__agy/sidecar/${sc.port}/")
+                            }
+                        }
                     })
                     body.addView(sRow)
                 }
@@ -3482,8 +4436,123 @@ class MainActivity : AppCompatActivity() {
 
     private fun closeFindBar() {
         inChatFindBar.visibility = View.GONE
+        inChatSearchQuery = ""
+        inChatCurrentMatchIdx = 0
         inChatFindInput.setText("")
-        webView.clearMatches()
+        inChatFindCount.text = "0 处"
+        renderNativeMiddleArea(force = true)
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun openDedicatedWebSheet(title: String, pathOrUrl: String) {
+        if (!currentState.isRunning || currentState.socksPort <= 0) {
+            showToast("桌面加密隧道尚未连接")
+            return
+        }
+        val cleanBase = currentState.targetUrl.trimEnd('/')
+        val fullUrl = if (pathOrUrl.startsWith("http://", ignoreCase = true) ||
+            pathOrUrl.startsWith("https://", ignoreCase = true)
+        ) {
+            pathOrUrl
+        } else {
+            cleanBase + (if (pathOrUrl.startsWith('/')) pathOrUrl else "/$pathOrUrl")
+        }
+
+        activeSheet?.dismiss()
+        val dialog = BottomSheetDialog(this, R.style.ThemeOverlay_AntigravityRemote_BottomSheet)
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundResource(R.drawable.bg_sheet_top32)
+            setPadding(dp(12), dp(8), dp(12), dp(12))
+        }
+
+        val handle = View(this).apply {
+            setBackgroundResource(R.drawable.bg_pill_surface3)
+            layoutParams = LinearLayout.LayoutParams(dp(38), dp(4)).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+                bottomMargin = dp(8)
+            }
+        }
+        root.addView(handle)
+
+        val hdr = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(6), dp(2), dp(6), dp(8))
+        }
+        hdr.addView(TextView(this).apply {
+            text = title
+            setTextColor(getColor(R.color.agy_text))
+            textSize = 14.5f
+            setTypeface(typeface, Typeface.BOLD)
+            maxLines = 1
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        hdr.addView(TextView(this).apply {
+            text = "✕"
+            setBackgroundResource(R.drawable.bg_pill_surface2)
+            setTextColor(getColor(R.color.agy_text_muted))
+            textSize = 12f
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(dp(30), dp(30))
+            setOnClickListener { dialog.dismiss() }
+        })
+        root.addView(hdr)
+
+        val modalWeb = WebView(this).apply {
+            val hPx = (resources.displayMetrics.heightPixels * 0.72f).toInt().coerceAtLeast(dp(380))
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, hPx)
+            setBackgroundColor(getColor(R.color.agy_bg))
+            settings.apply {
+                javaScriptEnabled = true
+                domStorageEnabled = true
+                databaseEnabled = true
+                useWideViewPort = true
+                loadWithOverviewMode = true
+                mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+            }
+            if (WebViewFeature.isFeatureSupported(WebViewFeature.ALGORITHMIC_DARKENING)) {
+                WebSettingsCompat.setAlgorithmicDarkeningAllowed(settings, false)
+            }
+            CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+            webViewClient = object : WebViewClient() {
+                override fun onReceivedSslError(v: WebView?, handler: SslErrorHandler?, error: SslError?) {
+                    val targetHost = Uri.parse(currentState.targetUrl).host
+                    val errorHost = error?.url?.let { runCatching { Uri.parse(it).host }.getOrNull() }
+                    val effectivePem = currentState.rootCaPem.ifBlank {
+                        SecureConfigStore.loadEmbeddedRootCA(this@MainActivity)
+                    }
+                    if (!errorHost.isNullOrBlank() &&
+                        errorHost.equals(targetHost, ignoreCase = true) &&
+                        TunnelRepository.verifySslCertAgainstRootPem(error?.certificate, targetHost, effectivePem)
+                    ) {
+                        handler?.proceed()
+                    } else {
+                        handler?.cancel()
+                    }
+                }
+            }
+        }
+        root.addView(modalWeb)
+
+        dialog.setContentView(root)
+        dialog.behavior.state = BottomSheetBehavior.STATE_EXPANDED
+        dialog.behavior.skipCollapsed = true
+        dialog.setOnShowListener {
+            dialog.findViewById<View>(com.google.android.material.R.id.design_bottom_sheet)
+                ?.setBackgroundColor(Color.TRANSPARENT)
+        }
+        dialog.setOnDismissListener {
+            runCatching {
+                modalWeb.stopLoading()
+                modalWeb.destroy()
+            }
+            if (activeSheet === dialog) activeSheet = null
+            refreshDesktopBackendData()
+        }
+        activeSheet = dialog
+        dialog.show()
+        modalWeb.loadUrl(fullUrl)
     }
 
     private fun handleDeepLinkIntent(intent: Intent?) {

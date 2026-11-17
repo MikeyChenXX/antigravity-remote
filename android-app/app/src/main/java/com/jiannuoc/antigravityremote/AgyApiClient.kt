@@ -77,6 +77,11 @@ data class RemoteDirEntry(
     val isDirectory: Boolean
 )
 
+data class LocalUserInfo(
+    val homeDirPath: String,
+    val username: String
+)
+
 object AgyApiClient {
     private const val CHUNK_BYTES = 4 * 1024 * 1024
     private const val CONNECT_TIMEOUT_MS = 10_000
@@ -167,7 +172,7 @@ object AgyApiClient {
                     val obj = arr.optJSONObject(i) ?: continue
                     val fullPath = obj.optString("path", "")
                         .ifBlank { obj.optString("fullPath", "") }
-                        .ifBlank { obj.optString("uri", "").removePrefix("file:///").replace('/', '\\') }
+                        .ifBlank { fileUriToPath(obj.optString("uri", "")) }
                         .trim()
                     val name = obj.optString("name", "").ifBlank {
                         fullPath.substringAfterLast('\\').substringAfterLast('/')
@@ -179,6 +184,76 @@ object AgyApiClient {
                     }
                 }
             }
+        }
+    }
+
+    fun fileUriToPath(raw: String): String {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return ""
+        if (!trimmed.startsWith("file://", ignoreCase = true)) {
+            return trimmed
+        }
+        return runCatching {
+            val uri = Uri.parse(trimmed)
+            val auth = uri.authority.orEmpty()
+            val path = Uri.decode(uri.path.orEmpty())
+            if (auth.isNotEmpty() && path.length > 1) {
+                "\\\\$auth${path.replace('/', '\\')}"
+            } else {
+                val winMatch = Regex("^/([a-zA-Z]):(.*)$").matchEntire(path)
+                if (winMatch != null) {
+                    val drive = winMatch.groupValues[1].lowercase()
+                    val rest = winMatch.groupValues[2].replace('/', '\\').ifEmpty { "\\" }
+                    "$drive:$rest"
+                } else {
+                    path.ifEmpty { trimmed }
+                }
+            }
+        }.getOrElse { trimmed }
+    }
+
+    suspend fun fetchLocalUserInfo(state: TunnelState): Result<LocalUserInfo> = withContext(Dispatchers.IO) {
+        callConnectRpc(state, "GetLocalUserInfo", JSONObject()).mapCatching { resp ->
+            LocalUserInfo(
+                homeDirPath = fileUriToPath(resp.optString("homeDirUri", "")),
+                username = resp.optString("username", "").trim()
+            )
+        }
+    }
+
+    suspend fun fetchGitBranches(state: TunnelState, projectPath: String): Result<List<String>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val clean = projectPath.trim().trimEnd('/', '\\')
+            if (clean.isEmpty()) return@runCatching listOf("main")
+            val sep = if (clean.contains('\\') || Regex("^[a-zA-Z]:").containsMatchIn(clean)) "\\" else "/"
+            val headsPath = "$clean$sep.git${sep}refs${sep}heads"
+            val topEntries = fetchDirectoryEntries(state, headsPath).getOrElse { emptyList() }
+            val collected = LinkedHashSet<String>()
+            val subDirs = mutableListOf<RemoteDirEntry>()
+            for (entry in topEntries) {
+                if (entry.isDirectory) {
+                    subDirs.add(entry)
+                } else if (entry.name.isNotBlank()) {
+                    collected.add(entry.name.trim())
+                }
+            }
+            for (dir in subDirs.take(4)) {
+                val subPath = dir.path.ifBlank { "$headsPath$sep${dir.name}" }
+                val subEntries = fetchDirectoryEntries(state, subPath).getOrElse { emptyList() }
+                for (sub in subEntries) {
+                    if (!sub.isDirectory && sub.name.isNotBlank()) {
+                        collected.add("${dir.name}/${sub.name.trim()}")
+                    }
+                }
+            }
+            if (collected.isEmpty()) {
+                return@runCatching listOf("main")
+            }
+            val ordered = mutableListOf<String>()
+            if (collected.remove("main")) ordered.add("main")
+            if (collected.remove("master")) ordered.add("master")
+            ordered.addAll(collected.sorted())
+            ordered
         }
     }
 

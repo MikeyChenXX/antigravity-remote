@@ -534,7 +534,7 @@ class AgyWebBridge(
             webView.evaluateJavascript("window.__agyWorkBuddyBridge && window.__agyWorkBuddyBridge.pickMenuLabel($quoted);", null)
         }
 
-        internal const val DOC_START_SCRIPT = """
+        internal val DOC_START_SCRIPT: String = """
 (function() {
   if (!window.__agyRpcCache) {
     window.__agyRpcCache = {
@@ -993,7 +993,7 @@ class AgyWebBridge(
 })();
         """.trimIndent()
 
-        internal const val INSTALL_SCRIPT = """
+        internal val INSTALL_SCRIPT_A: String = """
 (function() {
   if (window.__agyWorkBuddyBridge) {
     window.__agyWorkBuddyBridge.emitNow();
@@ -1826,7 +1826,9 @@ class AgyWebBridge(
       hasOlderMessages: hasOlderMessages
     };
   }
+        """.trimIndent()
 
+        internal val INSTALL_SCRIPT_B: String = """
   function visibleButtons(root) {
     var out = [];
     var all = (root || document).querySelectorAll("button, [role=\"button\"]");
@@ -2650,5 +2652,7 @@ class AgyWebBridge(
   scheduleEmit(true);
 })();
         """.trimIndent()
+
+        internal val INSTALL_SCRIPT: String = INSTALL_SCRIPT_A + "\n" + INSTALL_SCRIPT_B
     }
 }

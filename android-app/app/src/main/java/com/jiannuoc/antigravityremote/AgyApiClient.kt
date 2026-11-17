@@ -46,10 +46,277 @@ data class UploadedFileResult(
     val size: Long
 )
 
+data class RemoteModelGroup(
+    val id: String,
+    val label: String,
+    val provider: String,
+    val badge: String,
+    val quotaPct: String,
+    val supportedEfforts: List<String>,
+    val defaultEffort: String,
+    val exactLabelsByEffort: Map<String, String> = emptyMap()
+)
+
+data class RemoteUserStatus(
+    val email: String,
+    val planName: String,
+    val models: List<RemoteModelGroup>,
+    val fetchedAtMs: Long
+)
+
+data class RemoteSidecarInfo(
+    val name: String,
+    val port: Int,
+    val baseUrl: String,
+    val active: Boolean
+)
+
+data class RemoteDirEntry(
+    val name: String,
+    val path: String,
+    val isDirectory: Boolean
+)
+
 object AgyApiClient {
     private const val CHUNK_BYTES = 4 * 1024 * 1024
     private const val CONNECT_TIMEOUT_MS = 10_000
     private const val READ_TIMEOUT_MS = 45_000
+    private val EFFORT_SUFFIX_RE = Regex("""\s*\((Low|Medium|High|Minimal|Thinking|Fast|Deep)\)\s*$""", RegexOption.IGNORE_CASE)
+
+    suspend fun callConnectRpc(
+        state: TunnelState,
+        method: String,
+        bodyObj: JSONObject = JSONObject()
+    ): Result<JSONObject> = withContext(Dispatchers.IO) {
+        runCatching {
+            val cleanMethod = method.trim().trimStart('/')
+            val (code, body) = requestText(
+                state = state,
+                method = "POST",
+                pathAndQuery = "/exa.language_server_pb.LanguageServerService/$cleanMethod",
+                jsonBody = bodyObj.toString(),
+                extraHeaders = mapOf("Connect-Protocol-Version" to "1")
+            )
+            if (code !in 200..299) {
+                throw IllegalStateException(extractError(body, "$cleanMethod 请求失败 ($code)"))
+            }
+            if (body.isBlank()) JSONObject() else JSONObject(body)
+        }
+    }
+
+    suspend fun fetchUserStatus(state: TunnelState): Result<RemoteUserStatus> = withContext(Dispatchers.IO) {
+        callConnectRpc(state, "GetUserStatus").mapCatching { resp ->
+            val root = resp.optJSONObject("userStatus") ?: resp
+            val email = root.optString("email", "").trim()
+            val rawPlan = root.optJSONObject("planStatus")
+                ?.optJSONObject("planInfo")
+                ?.optString("planName", "")
+                ?.trim()
+                .orEmpty()
+            val planLabel = if (rawPlan.isNotEmpty()) "$rawPlan · 已激活" else "Antigravity · 已激活"
+
+            val cfgObj = root.optJSONObject("cascadeModelConfigData")
+            val cfgArr = cfgObj?.optJSONArray("clientModelConfigs") ?: JSONArray()
+            val models = parseModelConfigArray(cfgArr)
+            RemoteUserStatus(
+                email = email,
+                planName = planLabel,
+                models = models,
+                fetchedAtMs = System.currentTimeMillis()
+            )
+        }
+    }
+
+    suspend fun fetchSidecars(state: TunnelState): Result<List<RemoteSidecarInfo>> = withContext(Dispatchers.IO) {
+        callConnectRpc(state, "GetSidecars").mapCatching { resp ->
+            val arr = resp.optJSONArray("sidecars") ?: JSONArray()
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val baseUrl = obj.optString("baseUrl", "").trim()
+                    val rawPort = obj.opt("webPort")
+                    var port = (rawPort as? Number)?.toInt() ?: rawPort?.toString()?.trim()?.toIntOrNull() ?: 0
+                    if (port <= 0 && baseUrl.isNotEmpty()) {
+                        port = runCatching { URL(baseUrl).port }.getOrDefault(0)
+                    }
+                    val statusRaw = obj.opt("status")?.toString()?.uppercase().orEmpty()
+                    val active = statusRaw.contains("RUNNING") || statusRaw == "2" || statusRaw == "ACTIVE" || baseUrl.isNotEmpty()
+                    val title = obj.optString("name", "").ifBlank {
+                        if (port > 0) "本地服务端口 :$port" else "Sidecar #${i + 1}"
+                    }
+                    if (port > 0 || baseUrl.isNotEmpty()) {
+                        add(RemoteSidecarInfo(name = title, port = port, baseUrl = baseUrl, active = active))
+                    }
+                }
+            }
+        }
+    }
+
+    suspend fun fetchDirectoryEntries(state: TunnelState, dirPath: String): Result<List<RemoteDirEntry>> = withContext(Dispatchers.IO) {
+        val req = JSONObject().apply {
+            put("directoryPath", dirPath)
+            put("path", dirPath)
+        }
+        callConnectRpc(state, "FetchDirectoryContents", req).mapCatching { resp ->
+            val arr = resp.optJSONArray("entries")
+                ?: resp.optJSONArray("items")
+                ?: resp.optJSONArray("files")
+                ?: JSONArray()
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val fullPath = obj.optString("path", "")
+                        .ifBlank { obj.optString("fullPath", "") }
+                        .ifBlank { obj.optString("uri", "").removePrefix("file:///").replace('/', '\\') }
+                        .trim()
+                    val name = obj.optString("name", "").ifBlank {
+                        fullPath.substringAfterLast('\\').substringAfterLast('/')
+                    }
+                    val typeStr = obj.optString("type", "").lowercase()
+                    val isDir = obj.optBoolean("isDirectory", obj.optBoolean("isDir", typeStr == "directory" || typeStr == "dir"))
+                    if (name.isNotEmpty() && fullPath.isNotEmpty()) {
+                        add(RemoteDirEntry(name = name, path = fullPath, isDirectory = isDir))
+                    }
+                }
+            }
+        }
+    }
+
+    fun parseModelConfigArray(arr: JSONArray): List<RemoteModelGroup> {
+        if (arr.length() == 0) return emptyList()
+        data class MutableGroup(
+            var id: String,
+            val label: String,
+            val provider: String,
+            var badge: String,
+            var quotaPct: String,
+            val efforts: LinkedHashSet<String>,
+            var defaultEffort: String,
+            val exactByEffort: LinkedHashMap<String, String>
+        )
+
+        val groups = LinkedHashMap<String, MutableGroup>()
+        for (i in 0 until arr.length()) {
+            val item = arr.optJSONObject(i) ?: continue
+            val rawLabel = item.optString("label", "").trim().ifBlank {
+                item.optString("name", "").trim()
+            }
+            if (rawLabel.isEmpty()) continue
+            if (item.optBoolean("disabled", false)) continue
+
+            val suffixMatch = EFFORT_SUFFIX_RE.find(rawLabel)
+            val baseLabel = if (suffixMatch != null) {
+                rawLabel.substring(0, suffixMatch.range.first).trim()
+            } else {
+                rawLabel
+            }
+            val parsedEffort = normalizeEffortKey(suffixMatch?.groupValues?.getOrNull(1))
+            val modelId = item.optJSONObject("modelOrAlias")?.optString("model", "")?.trim()
+                ?.ifEmpty { null }
+                ?: item.optString("id", "").trim().ifEmpty {
+                    baseLabel.lowercase().replace(Regex("[^a-z0-9.]+"), "-")
+                }
+
+            val quotaFrac = item.optJSONObject("quotaInfo")?.optDouble("remainingFraction", -1.0) ?: -1.0
+            val quotaStr = if (quotaFrac in 0.0..1.0) "${(quotaFrac * 100).toInt().coerceIn(0, 100)}%" else ""
+
+            val rawBadge = item.optString("tagTitle", "").trim()
+            val badgeZh = localizeBadge(rawBadge, item.optBoolean("isRecommended", false), baseLabel)
+            val provider = inferProvider(baseLabel)
+
+            val explicitEfforts = mutableListOf<String>()
+            val effArr = item.optJSONArray("supportedEfforts") ?: item.optJSONArray("effortLevels")
+            if (effArr != null) {
+                for (j in 0 until effArr.length()) {
+                    val norm = normalizeEffortKey(effArr.optString(j, ""))
+                    if (norm != null && !explicitEfforts.contains(norm)) {
+                        explicitEfforts.add(norm)
+                    }
+                }
+            }
+
+            val existing = groups.getOrPut(baseLabel) {
+                MutableGroup(
+                    id = modelId,
+                    label = baseLabel,
+                    provider = provider,
+                    badge = badgeZh,
+                    quotaPct = quotaStr,
+                    efforts = LinkedHashSet(),
+                    defaultEffort = "",
+                    exactByEffort = LinkedHashMap()
+                )
+            }
+            if (existing.badge.isEmpty() && badgeZh.isNotEmpty()) existing.badge = badgeZh
+            if (existing.quotaPct.isEmpty() && quotaStr.isNotEmpty()) existing.quotaPct = quotaStr
+            if (parsedEffort != null) {
+                existing.efforts.add(parsedEffort)
+                existing.exactByEffort[parsedEffort] = rawLabel
+            }
+            explicitEfforts.forEach { existing.efforts.add(it) }
+        }
+
+        return groups.values.map { g ->
+            val supported = if (g.efforts.isNotEmpty()) {
+                listOf("Low", "Medium", "High").filter { g.efforts.contains(it) }.ifEmpty { g.efforts.toList() }
+            } else if (g.label.contains("Flash", ignoreCase = true)) {
+                listOf("Low", "Medium")
+            } else {
+                listOf("Low", "Medium", "High")
+            }
+            val defEffort = when {
+                g.label.contains("Flash", ignoreCase = true) && supported.contains("Low") -> "Low"
+                supported.contains("High") -> "High"
+                supported.contains("Medium") -> "Medium"
+                else -> supported.first()
+            }
+            RemoteModelGroup(
+                id = g.id,
+                label = g.label,
+                provider = g.provider,
+                badge = g.badge,
+                quotaPct = g.quotaPct,
+                supportedEfforts = supported,
+                defaultEffort = defEffort,
+                exactLabelsByEffort = g.exactByEffort
+            )
+        }
+    }
+
+    private fun normalizeEffortKey(raw: String?): String? {
+        val clean = raw?.trim()?.lowercase().orEmpty()
+        return when (clean) {
+            "low", "minimal", "fast" -> "Low"
+            "medium", "standard", "balanced" -> "Medium"
+            "high", "thinking", "deep" -> "High"
+            else -> null
+        }
+    }
+
+    private fun inferProvider(label: String): String {
+        val low = label.lowercase()
+        return when {
+            low.contains("claude") -> "Anthropic"
+            low.contains("gemini") -> "Google"
+            low.contains("gpt") || low.startsWith("o3") || low.startsWith("o4") -> "OpenAI"
+            else -> "Antigravity"
+        }
+    }
+
+    private fun localizeBadge(rawBadge: String, isRecommended: Boolean, label: String): String {
+        val low = rawBadge.lowercase()
+        return when {
+            low == "default" -> "默认"
+            low == "recommended" || isRecommended -> "推荐"
+            low == "new" -> "新"
+            low == "fast" || label.contains("Flash", ignoreCase = true) -> "极速"
+            low == "reasoning" -> "深度推理"
+            low == "balanced" -> "均衡"
+            low == "stable" -> "稳定"
+            rawBadge.isNotBlank() -> rawBadge
+            else -> ""
+        }
+    }
 
     suspend fun readRule(state: TunnelState, path: String): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
@@ -385,9 +652,11 @@ object AgyApiClient {
         state: TunnelState,
         method: String,
         pathAndQuery: String,
-        jsonBody: String? = null
+        jsonBody: String? = null,
+        extraHeaders: Map<String, String> = emptyMap()
     ): Pair<Int, String> {
         val conn = openConnection(state, method, pathAndQuery)
+        extraHeaders.forEach { (k, v) -> conn.setRequestProperty(k, v) }
         if (jsonBody != null) {
             conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
             conn.doOutput = true

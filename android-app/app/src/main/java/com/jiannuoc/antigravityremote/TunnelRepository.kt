@@ -100,7 +100,7 @@ object TunnelRepository {
             try {
                 onProgress?.let { cb ->
                     withContext(Dispatchers.Main) {
-                        cb(1, "派生 Argon2id + HKDF 零信任密钥...")
+                        cb(1, "正在验证密钥并协商会话...")
                     }
                 }
 
@@ -134,7 +134,7 @@ object TunnelRepository {
                     delay(260L)
                     onProgress?.let { cb ->
                         withContext(Dispatchers.Main) {
-                            cb(2, "握手协调器 $cleanServer ...")
+                            cb(2, "正在连接协调服务器 $cleanServer ...")
                         }
                     }
                 }
@@ -147,7 +147,7 @@ object TunnelRepository {
 
                 onProgress?.let { cb ->
                     withContext(Dispatchers.Main) {
-                        cb(3, "启动 WireGuard 隧道与 E2E SSO...")
+                        cb(3, "正在建立加密隧道与单点登录...")
                     }
                 }
 

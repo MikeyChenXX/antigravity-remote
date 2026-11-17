@@ -1,34 +1,39 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="agy_bg">#0E1117</color>
-    <color name="agy_surface">#171C26</color>
-    <color name="agy_surface_2">#212836</color>
-    <color name="agy_surface_3">#2C3548</color>
-    <color name="agy_surface_elevated">#212836</color>
+    <color name="agy_bg">#F4F6FB</color>
+    <color name="agy_surface">#FFFFFF</color>
+    <color name="agy_surface_2">#EEF2F8</color>
+    <color name="agy_surface_3">#E2E8F2</color>
+    <color name="agy_surface_elevated">#FFFFFF</color>
 
-    <color name="agy_text">#F1F5F9</color>
-    <color name="agy_text_2">#CBD5E1</color>
-    <color name="agy_text_muted">#8B9BB4</color>
+    <color name="agy_border">#120F172A</color>
+    <color name="agy_border_strong">#1F0F172A</color>
+
+    <color name="agy_text">#0F172A</color>
+    <color name="agy_text_2">#334155</color>
+    <color name="agy_text_muted">#64748B</color>
     <color name="agy_on_primary">#FFFFFF</color>
 
-    <color name="agy_primary">#3B82F6</color>
-    <color name="agy_accent">#3B82F6</color>
-    <color name="agy_accent_soft">#293B82F6</color>
-    <color name="agy_accent_text">#93C5FD</color>
+    <color name="agy_primary">#2563EB</color>
+    <color name="agy_accent">#2563EB</color>
+    <color name="agy_accent_soft">#1A2563EB</color>
+    <color name="agy_accent_text">#1D4ED8</color>
 
-    <color name="agy_purple">#8B5CF6</color>
-    <color name="agy_purple_soft">#2E8B5CF6</color>
+    <color name="agy_purple">#7C3AED</color>
+    <color name="agy_purple_soft">#1A7C3AED</color>
+    <color name="agy_purple_text">#6D28D9</color>
 
-    <color name="agy_green">#10B981</color>
-    <color name="agy_green_soft">#2910B981</color>
+    <color name="agy_green">#059669</color>
+    <color name="agy_green_soft">#1C059669</color>
 
-    <color name="agy_amber">#F59E0B</color>
-    <color name="agy_amber_soft">#29F59E0B</color>
+    <color name="agy_amber">#D97706</color>
+    <color name="agy_amber_soft">#1CD97706</color>
 
-    <color name="agy_error">#EF4444</color>
-    <color name="agy_error_soft">#29EF4444</color>
+    <color name="agy_error">#DC2626</color>
+    <color name="agy_error_soft">#1ADC2626</color>
 
-    <color name="agy_scrim">#AA06090E</color>
-    <color name="agy_code_bg">#0A0D12</color>
-    <color name="agy_toast_bg">#E60F172A</color>
+    <color name="agy_scrim">#420F172A</color>
+    <color name="agy_code_bg">#F1F5FB</color>
+    <color name="agy_code_text">#1E293B</color>
+    <color name="agy_toast_bg">#F5FFFFFF</color>
 </resources>

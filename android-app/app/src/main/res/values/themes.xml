@@ -1,12 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <style name="Theme.AntigravityRemote" parent="Theme.Material3.Dark.NoActionBar">
+    <style name="Theme.AntigravityRemote" parent="Theme.Material3.Light.NoActionBar">
         <item name="colorPrimary">@color/agy_accent</item>
         <item name="colorOnPrimary">@color/agy_on_primary</item>
         <item name="colorSurface">@color/agy_surface</item>
         <item name="android:windowBackground">@color/agy_bg</item>
         <item name="android:statusBarColor">@color/agy_bg</item>
-        <item name="android:navigationBarColor">@color/agy_bg</item>
+        <item name="android:navigationBarColor">@color/agy_surface</item>
         <item name="bottomSheetDialogTheme">@style/ThemeOverlay.AntigravityRemote.BottomSheet</item>
     </style>
 

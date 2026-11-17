@@ -1,11 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
-<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+<com.jiannuoc.antigravityremote.EdgeDrawerLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:id="@+id/rootContainer"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:background="@color/agy_bg">
 
-    <!-- ================= SCREEN 1: ULTRA-FLAT V3 ACCOUNT LOGIN ================= -->
+    <!-- ================= SCREEN 1: LIGHT-ONLY ACCOUNT LOGIN ================= -->
     <androidx.core.widget.NestedScrollView
         android:id="@+id/loginScreen"
         android:layout_width="match_parent"
@@ -21,22 +21,28 @@
             android:paddingTop="28dp"
             android:paddingBottom="24dp">
 
-            <!-- Brand Header -->
-            <TextView
-                android:layout_width="50dp"
-                android:layout_height="50dp"
-                android:background="@drawable/bg_brand_22"
-                android:gravity="center"
-                android:text="AG"
-                android:textColor="@color/agy_on_primary"
-                android:textSize="18sp"
-                android:textStyle="bold" />
+            <!-- White-Background Centered Brand Logo -->
+            <FrameLayout
+                android:layout_width="56dp"
+                android:layout_height="56dp"
+                android:background="@drawable/bg_brand_white_18"
+                android:elevation="2dp">
+
+                <ImageView
+                    android:id="@+id/loginBrandLogoImg"
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent"
+                    android:contentDescription="Antigravity"
+                    android:padding="13dp"
+                    android:scaleType="fitCenter"
+                    android:src="@drawable/ic_launcher_logo" />
+            </FrameLayout>
 
             <TextView
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="14dp"
-                android:text="Antigravity Remote"
+                android:text="Antigravity 远程"
                 android:textColor="@color/agy_text"
                 android:textSize="22sp"
                 android:textStyle="bold" />
@@ -46,16 +52,17 @@
                 android:layout_height="wrap_content"
                 android:layout_marginTop="6dp"
                 android:lineSpacingExtra="3dp"
-                android:text="v3 零信任账号直连 · 内置用户态 WireGuard 与 E2E 单点登录，无需导入配置或二次网页输入密码。"
+                android:text="零信任加密直连桌面端 · 项目侧边栏与动态模型实时同步，单点免密登录。"
                 android:textColor="@color/agy_text_muted"
                 android:textSize="13sp" />
 
-            <!-- Flat Tonal Login Card -->
+            <!-- Light Tonal Login Card -->
             <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="20dp"
                 android:background="@drawable/bg_card_28"
+                android:elevation="1dp"
                 android:orientation="vertical"
                 android:padding="20dp">
 
@@ -80,9 +87,10 @@
                         android:background="@drawable/bg_pill_green_soft"
                         android:paddingHorizontal="10dp"
                         android:paddingVertical="4dp"
-                        android:text="内置 ECS 节点"
+                        android:text="默认云端节点"
                         android:textColor="@color/agy_green"
-                        android:textSize="11sp" />
+                        android:textSize="11sp"
+                        android:textStyle="bold" />
                 </LinearLayout>
 
                 <TextView
@@ -145,7 +153,7 @@
                         android:layout_height="wrap_content"
                         android:layout_gravity="center_vertical|end"
                         android:layout_marginEnd="10dp"
-                        android:background="@drawable/bg_pill_surface3"
+                        android:background="@drawable/bg_pill_surface"
                         android:clickable="true"
                         android:focusable="true"
                         android:paddingHorizontal="10dp"
@@ -161,7 +169,7 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="14dp"
-                    android:background="@drawable/bg_surface2_18"
+                    android:background="@drawable/bg_pill_accent_soft"
                     android:orientation="vertical"
                     android:padding="12dp"
                     android:visibility="gone">
@@ -176,7 +184,7 @@
                             android:layout_width="0dp"
                             android:layout_height="wrap_content"
                             android:layout_weight="1"
-                            android:text="正在派生零信任密钥..."
+                            android:text="正在验证密钥并协商会话..."
                             android:textColor="@color/agy_accent_text"
                             android:textSize="12sp"
                             android:textStyle="bold" />
@@ -230,7 +238,7 @@
                     android:textStyle="bold" />
             </LinearLayout>
 
-            <!-- Collapsible v3 Server Address Setting -->
+            <!-- Collapsible Server Address Setting -->
             <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
@@ -253,9 +261,10 @@
                         android:layout_width="0dp"
                         android:layout_height="wrap_content"
                         android:layout_weight="1"
-                        android:text="服务器地址设置"
+                        android:text="服务器与高级选项"
                         android:textColor="@color/agy_text_2"
-                        android:textSize="12sp" />
+                        android:textSize="12sp"
+                        android:textStyle="bold" />
 
                     <TextView
                         android:id="@+id/toggleServerArrow"
@@ -279,7 +288,7 @@
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
                         android:layout_marginStart="4dp"
-                        android:text="ECS 协调器地址 (TCP TLS 1.3)"
+                        android:text="协调服务器地址 (TLS 1.3)"
                         android:textColor="@color/agy_text_muted"
                         android:textSize="11sp" />
 
@@ -304,7 +313,7 @@
                         android:layout_height="wrap_content"
                         android:layout_marginStart="4dp"
                         android:layout_marginTop="6dp"
-                        android:text="内置 Root CA + SPKI 指纹校验；E2EKey 仅存于 Android EncryptedSharedPreferences。"
+                        android:text="内置根证书与公钥指纹固定校验；端到端密钥仅加密存储于本机安全区。"
                         android:textColor="@color/agy_text_muted"
                         android:textSize="11sp" />
                 </LinearLayout>
@@ -320,7 +329,7 @@
                 android:layout_height="wrap_content"
                 android:layout_marginTop="20dp"
                 android:gravity="center"
-                android:text="账号由管理员在 ECS 通过 agy-coord user add 分发"
+                android:text="账号由管理员在服务端统一创建与分发"
                 android:textColor="@color/agy_text_muted"
                 android:textSize="12sp" />
         </LinearLayout>
@@ -331,10 +340,11 @@
         android:id="@+id/workspaceScreen"
         android:layout_width="match_parent"
         android:layout_height="match_parent"
+        android:background="@color/agy_bg"
         android:orientation="vertical"
         android:visibility="gone">
 
-        <!-- Ultra-Flat Top Bar -->
+        <!-- Native Clean Top Bar -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -345,8 +355,8 @@
 
             <FrameLayout
                 android:id="@+id/btnOpenDrawer"
-                android:layout_width="38dp"
-                android:layout_height="38dp"
+                android:layout_width="36dp"
+                android:layout_height="36dp"
                 android:background="@drawable/bg_pill_surface"
                 android:clickable="true"
                 android:focusable="true">
@@ -377,7 +387,7 @@
                 android:id="@+id/headerTitleArea"
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
-                android:layout_marginStart="10dp"
+                android:layout_marginStart="9dp"
                 android:layout_marginEnd="6dp"
                 android:layout_weight="1"
                 android:clickable="true"
@@ -406,8 +416,10 @@
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
                         android:layout_marginStart="4dp"
-                        android:text="📌"
-                        android:textSize="11sp"
+                        android:text="置顶"
+                        android:textColor="@color/agy_accent_text"
+                        android:textSize="10sp"
+                        android:textStyle="bold"
                         android:visibility="gone" />
                 </LinearLayout>
 
@@ -417,7 +429,7 @@
                     android:layout_height="wrap_content"
                     android:ellipsize="end"
                     android:maxLines="1"
-                    android:text="正在连接桌面 Antigravity..."
+                    android:text="正在连接桌面服务..."
                     android:textColor="@color/agy_text_muted"
                     android:textSize="11sp" />
             </LinearLayout>
@@ -435,21 +447,21 @@
 
                 <View
                     android:id="@+id/pcOnlineDot"
-                    android:layout_width="8dp"
-                    android:layout_height="8dp"
+                    android:layout_width="7dp"
+                    android:layout_height="7dp"
                     android:background="@drawable/bg_dot_green" />
 
                 <TextView
                     android:id="@+id/headerPcName"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:layout_marginStart="6dp"
+                    android:layout_marginStart="5dp"
                     android:ellipsize="end"
                     android:maxLines="1"
-                    android:maxWidth="72dp"
+                    android:maxWidth="66dp"
                     android:text="桌面端"
                     android:textColor="@color/agy_text"
-                    android:textSize="12sp"
+                    android:textSize="11.5sp"
                     android:textStyle="bold" />
 
                 <TextView
@@ -458,11 +470,12 @@
                     android:layout_marginStart="3dp"
                     android:text="▾"
                     android:textColor="@color/agy_text_muted"
-                    android:textSize="11sp" />
+                    android:textSize="10.5sp" />
             </LinearLayout>
 
+            <!-- Auxiliary Pane Trigger (◫) -->
             <FrameLayout
-                android:id="@+id/btnOpenWorkbench"
+                android:id="@+id/btnOpenAuxPane"
                 android:layout_width="36dp"
                 android:layout_height="36dp"
                 android:layout_marginStart="6dp"
@@ -474,11 +487,13 @@
                     android:layout_width="match_parent"
                     android:layout_height="match_parent"
                     android:gravity="center"
-                    android:text="🗂"
-                    android:textSize="14sp" />
+                    android:text="◫"
+                    android:textColor="@color/agy_text"
+                    android:textSize="15sp"
+                    android:textStyle="bold" />
 
                 <TextView
-                    android:id="@+id/workbenchBadge"
+                    android:id="@+id/auxPaneBadge"
                     android:layout_width="16dp"
                     android:layout_height="16dp"
                     android:layout_gravity="top|end"
@@ -506,15 +521,22 @@
                 android:textStyle="bold" />
         </LinearLayout>
 
+        <!-- Thin Divider -->
+        <View
+            android:layout_width="match_parent"
+            android:layout_height="1dp"
+            android:background="@color/agy_border" />
+
         <!-- Collapsible In-Chat Find Bar -->
         <LinearLayout
             android:id="@+id/inChatFindBar"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
+            android:background="@color/agy_bg"
             android:gravity="center_vertical"
             android:orientation="horizontal"
             android:paddingHorizontal="12dp"
-            android:paddingBottom="8dp"
+            android:paddingVertical="8dp"
             android:visibility="gone">
 
             <LinearLayout
@@ -533,7 +555,7 @@
                     android:layout_height="wrap_content"
                     android:layout_weight="1"
                     android:background="@android:color/transparent"
-                    android:hint="在当前对话中查找..."
+                    android:hint="在当前对话流中查找..."
                     android:imeOptions="actionSearch"
                     android:inputType="text"
                     android:maxLines="1"
@@ -580,7 +602,7 @@
                 android:textSize="12sp" />
         </LinearLayout>
 
-        <!-- Live Antigravity Stream Container -->
+        <!-- Stripped Light Antigravity Stream Container -->
         <FrameLayout
             android:layout_width="match_parent"
             android:layout_height="0dp"
@@ -607,6 +629,7 @@
                 android:layout_gravity="center"
                 android:layout_margin="24dp"
                 android:background="@drawable/bg_card_24"
+                android:elevation="2dp"
                 android:gravity="center"
                 android:orientation="vertical"
                 android:padding="20dp"
@@ -668,77 +691,30 @@
             android:paddingBottom="8dp"
             android:visibility="gone" />
 
-        <!-- WorkBuddy Ultra-Flat Rounded Composer -->
+        <!-- Option A Native Adapted Composer Footer -->
         <LinearLayout
             android:id="@+id/composerFooter"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:background="@drawable/bg_dock_composer"
+            android:elevation="4dp"
             android:orientation="vertical"
             android:paddingHorizontal="12dp"
-            android:paddingTop="10dp"
+            android:paddingTop="9dp"
             android:paddingBottom="10dp">
 
-            <!-- Mode Pill Switcher + Model/CustomAgent Pill -->
+            <!-- New Conversation Context Bar (Project & Branch selector shown on new conversations) -->
             <LinearLayout
+                android:id="@+id/newConvContextBar"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
+                android:layout_marginBottom="7dp"
                 android:gravity="center_vertical"
-                android:orientation="horizontal">
-
-                <LinearLayout
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:background="@drawable/bg_pill_surface2"
-                    android:orientation="horizontal"
-                    android:padding="3dp">
-
-                    <TextView
-                        android:id="@+id/modeAskBtn"
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:clickable="true"
-                        android:focusable="true"
-                        android:paddingHorizontal="11dp"
-                        android:paddingVertical="5dp"
-                        android:text="Ask"
-                        android:textColor="@color/agy_text_muted"
-                        android:textSize="12sp" />
-
-                    <TextView
-                        android:id="@+id/modePlanBtn"
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:clickable="true"
-                        android:focusable="true"
-                        android:paddingHorizontal="11dp"
-                        android:paddingVertical="5dp"
-                        android:text="Plan"
-                        android:textColor="@color/agy_text_muted"
-                        android:textSize="12sp" />
-
-                    <TextView
-                        android:id="@+id/modeCraftBtn"
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:background="@drawable/bg_pill_accent"
-                        android:clickable="true"
-                        android:focusable="true"
-                        android:paddingHorizontal="11dp"
-                        android:paddingVertical="5dp"
-                        android:text="⚡ 实干"
-                        android:textColor="@color/agy_on_primary"
-                        android:textSize="12sp"
-                        android:textStyle="bold" />
-                </LinearLayout>
-
-                <Space
-                    android:layout_width="0dp"
-                    android:layout_height="1dp"
-                    android:layout_weight="1" />
+                android:orientation="horizontal"
+                android:visibility="gone">
 
                 <TextView
-                    android:id="@+id/btnOpenModelSheet"
+                    android:id="@+id/btnCtxProject"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:background="@drawable/bg_pill_surface2"
@@ -746,12 +722,45 @@
                     android:ellipsize="end"
                     android:focusable="true"
                     android:maxLines="1"
-                    android:maxWidth="178dp"
-                    android:paddingHorizontal="12dp"
-                    android:paddingVertical="6dp"
-                    android:text="模型 · 默认智能体 ▾"
+                    android:maxWidth="170dp"
+                    android:paddingHorizontal="10dp"
+                    android:paddingVertical="5dp"
+                    android:text="独立对话 ▾"
                     android:textColor="@color/agy_text_2"
-                    android:textSize="12sp" />
+                    android:textSize="11.5sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/btnCtxBranch"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="6dp"
+                    android:background="@drawable/bg_pill_surface2"
+                    android:clickable="true"
+                    android:ellipsize="end"
+                    android:focusable="true"
+                    android:fontFamily="monospace"
+                    android:maxLines="1"
+                    android:maxWidth="130dp"
+                    android:paddingHorizontal="10dp"
+                    android:paddingVertical="5dp"
+                    android:text="main ▾"
+                    android:textColor="@color/agy_text_2"
+                    android:textSize="11sp"
+                    android:visibility="gone" />
+
+                <Space
+                    android:layout_width="0dp"
+                    android:layout_height="1dp"
+                    android:layout_weight="1" />
+
+                <TextView
+                    android:id="@+id/txtCtxWorkspaceMode"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="本地工作区"
+                    android:textColor="@color/agy_text_muted"
+                    android:textSize="11sp" />
             </LinearLayout>
 
             <!-- Streaming File Upload Progress Pill -->
@@ -759,7 +768,7 @@
                 android:id="@+id/uploadProgressRow"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="8dp"
+                android:layout_marginBottom="7dp"
                 android:background="@drawable/bg_pill_accent_soft"
                 android:gravity="center_vertical"
                 android:orientation="horizontal"
@@ -774,7 +783,7 @@
                     android:layout_weight="1"
                     android:ellipsize="end"
                     android:maxLines="1"
-                    android:text="正在流式上传..."
+                    android:text="正在流式上传附件..."
                     android:textColor="@color/agy_accent_text"
                     android:textSize="12sp" />
 
@@ -795,7 +804,7 @@
                 android:id="@+id/composerChipsScroll"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="8dp"
+                android:layout_marginBottom="7dp"
                 android:scrollbars="none"
                 android:visibility="gone">
 
@@ -806,15 +815,14 @@
                     android:orientation="horizontal" />
             </HorizontalScrollView>
 
-            <!-- Rounded Input Capsule -->
+            <!-- Rounded Input Capsule (Model + Effort + Agent + Policy + @ + / + Send) -->
             <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="8dp"
                 android:background="@drawable/bg_surface2_24"
                 android:orientation="vertical"
-                android:paddingHorizontal="14dp"
-                android:paddingVertical="10dp">
+                android:paddingHorizontal="12dp"
+                android:paddingVertical="9dp">
 
                 <EditText
                     android:id="@+id/composerEditText"
@@ -822,13 +830,14 @@
                     android:layout_height="wrap_content"
                     android:background="@android:color/transparent"
                     android:gravity="top|start"
-                    android:hint="⚡ 实干：直接下达任务（Enter 换行，@ 引用，/ 指令）"
+                    android:hint="输入任务描述，输入 @ 引用文件，输入 / 调用指令"
                     android:inputType="textMultiLine|textCapSentences"
                     android:maxLines="5"
                     android:minLines="2"
+                    android:paddingHorizontal="2dp"
                     android:textColor="@color/agy_text"
                     android:textColorHint="@color/agy_text_muted"
-                    android:textSize="14sp" />
+                    android:textSize="13.5sp" />
 
                 <LinearLayout
                     android:layout_width="match_parent"
@@ -839,7 +848,7 @@
 
                     <TextView
                         android:id="@+id/btnToggleAttach"
-                        android:layout_width="32dp"
+                        android:layout_width="30dp"
                         android:layout_height="30dp"
                         android:background="@drawable/bg_pill_surface"
                         android:clickable="true"
@@ -851,32 +860,41 @@
                         android:textStyle="bold" />
 
                     <TextView
-                        android:id="@+id/btnOpenMention"
+                        android:id="@+id/btnOpenModelSheet"
                         android:layout_width="wrap_content"
                         android:layout_height="30dp"
-                        android:layout_marginStart="6dp"
+                        android:layout_marginStart="5dp"
                         android:background="@drawable/bg_pill_surface"
                         android:clickable="true"
+                        android:ellipsize="end"
                         android:focusable="true"
                         android:gravity="center"
-                        android:paddingHorizontal="12dp"
-                        android:text="\@ 引用"
+                        android:maxLines="1"
+                        android:maxWidth="158dp"
+                        android:paddingHorizontal="10dp"
+                        android:text="同步模型 ▾"
                         android:textColor="@color/agy_text_2"
-                        android:textSize="12sp" />
+                        android:textSize="11.5sp"
+                        android:textStyle="bold" />
 
                     <TextView
-                        android:id="@+id/btnOpenSlash"
+                        android:id="@+id/btnActiveAgentChip"
                         android:layout_width="wrap_content"
                         android:layout_height="30dp"
-                        android:layout_marginStart="6dp"
-                        android:background="@drawable/bg_pill_surface"
+                        android:layout_marginStart="5dp"
+                        android:background="@drawable/bg_pill_purple_soft"
                         android:clickable="true"
+                        android:ellipsize="end"
                         android:focusable="true"
                         android:gravity="center"
-                        android:paddingHorizontal="12dp"
-                        android:text="/ 指令"
-                        android:textColor="@color/agy_text_2"
-                        android:textSize="12sp" />
+                        android:maxLines="1"
+                        android:maxWidth="84dp"
+                        android:paddingHorizontal="9dp"
+                        android:text="\@调研"
+                        android:textColor="@color/agy_purple_text"
+                        android:textSize="11sp"
+                        android:textStyle="bold"
+                        android:visibility="gone" />
 
                     <Space
                         android:layout_width="0dp"
@@ -884,22 +902,66 @@
                         android:layout_weight="1" />
 
                     <TextView
-                        android:id="@+id/btnSendOrStop"
+                        android:id="@+id/btnOpenPolicySheet"
                         android:layout_width="wrap_content"
-                        android:layout_height="32dp"
+                        android:layout_height="30dp"
+                        android:background="@drawable/bg_pill_surface"
+                        android:clickable="true"
+                        android:focusable="true"
+                        android:gravity="center"
+                        android:paddingHorizontal="9dp"
+                        android:text="自动 ▾"
+                        android:textColor="@color/agy_text_2"
+                        android:textSize="11.5sp"
+                        android:textStyle="bold" />
+
+                    <TextView
+                        android:id="@+id/btnOpenMention"
+                        android:layout_width="wrap_content"
+                        android:layout_height="30dp"
+                        android:layout_marginStart="5dp"
+                        android:background="@drawable/bg_pill_surface"
+                        android:clickable="true"
+                        android:focusable="true"
+                        android:gravity="center"
+                        android:paddingHorizontal="9dp"
+                        android:text="\@"
+                        android:textColor="@color/agy_text_2"
+                        android:textSize="12sp"
+                        android:textStyle="bold" />
+
+                    <TextView
+                        android:id="@+id/btnOpenSlash"
+                        android:layout_width="wrap_content"
+                        android:layout_height="30dp"
+                        android:layout_marginStart="5dp"
+                        android:background="@drawable/bg_pill_surface"
+                        android:clickable="true"
+                        android:focusable="true"
+                        android:gravity="center"
+                        android:paddingHorizontal="9dp"
+                        android:text="/"
+                        android:textColor="@color/agy_text_2"
+                        android:textSize="12sp"
+                        android:textStyle="bold" />
+
+                    <TextView
+                        android:id="@+id/btnSendOrStop"
+                        android:layout_width="32dp"
+                        android:layout_height="30dp"
+                        android:layout_marginStart="5dp"
                         android:background="@drawable/bg_pill_accent"
                         android:clickable="true"
                         android:focusable="true"
                         android:gravity="center"
-                        android:paddingHorizontal="16dp"
-                        android:text="发送 ↑"
+                        android:text="↑"
                         android:textColor="@color/agy_on_primary"
-                        android:textSize="12sp"
+                        android:textSize="14sp"
                         android:textStyle="bold" />
                 </LinearLayout>
             </LinearLayout>
 
-            <!-- 4-Column Attachment Tray (No Legacy Web Fallback) -->
+            <!-- 4-Column Attachment Tray -->
             <LinearLayout
                 android:id="@+id/attachTrayGrid"
                 android:layout_width="match_parent"
@@ -923,16 +985,10 @@
                     <TextView
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
-                        android:text="🖼️"
-                        android:textSize="16sp" />
-
-                    <TextView
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:layout_marginTop="3dp"
                         android:text="相册"
                         android:textColor="@color/agy_text_2"
-                        android:textSize="11sp" />
+                        android:textSize="12sp"
+                        android:textStyle="bold" />
                 </LinearLayout>
 
                 <LinearLayout
@@ -951,16 +1007,10 @@
                     <TextView
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
-                        android:text="📷"
-                        android:textSize="16sp" />
-
-                    <TextView
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:layout_marginTop="3dp"
                         android:text="拍照"
                         android:textColor="@color/agy_text_2"
-                        android:textSize="11sp" />
+                        android:textSize="12sp"
+                        android:textStyle="bold" />
                 </LinearLayout>
 
                 <LinearLayout
@@ -979,16 +1029,10 @@
                     <TextView
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
-                        android:text="📎"
-                        android:textSize="16sp" />
-
-                    <TextView
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:layout_marginTop="3dp"
-                        android:text="大文件"
+                        android:text="文件"
                         android:textColor="@color/agy_text_2"
-                        android:textSize="11sp" />
+                        android:textSize="12sp"
+                        android:textStyle="bold" />
                 </LinearLayout>
 
                 <LinearLayout
@@ -1007,22 +1051,16 @@
                     <TextView
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
-                        android:text="📋"
-                        android:textSize="16sp" />
-
-                    <TextView
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:layout_marginTop="3dp"
                         android:text="剪贴板"
                         android:textColor="@color/agy_text_2"
-                        android:textSize="11sp" />
+                        android:textSize="12sp"
+                        android:textStyle="bold" />
                 </LinearLayout>
             </LinearLayout>
         </LinearLayout>
     </LinearLayout>
 
-    <!-- ================= LAYER 3: SLIDE-OVER 3-TAB DRAWER ================= -->
+    <!-- ================= LAYER 3: ANIMATED SIDEBAR DRAWER (PROJECTS + CONVERSATIONS + SUBVIEW) ================= -->
     <FrameLayout
         android:id="@+id/drawerOverlay"
         android:layout_width="match_parent"
@@ -1043,48 +1081,69 @@
             android:layout_height="match_parent"
             android:background="@drawable/bg_drawer_right32"
             android:clickable="true"
+            android:elevation="8dp"
             android:focusable="true"
             android:orientation="vertical"
-            android:paddingHorizontal="14dp"
-            android:paddingTop="16dp"
-            android:paddingBottom="16dp">
+            android:paddingTop="14dp"
+            android:paddingBottom="10dp">
 
+            <!-- Brand Header -->
             <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:gravity="center_vertical"
                 android:orientation="horizontal"
-                android:paddingHorizontal="4dp">
+                android:paddingHorizontal="14dp"
+                android:paddingBottom="10dp">
+
+                <FrameLayout
+                    android:layout_width="30dp"
+                    android:layout_height="30dp"
+                    android:background="@drawable/bg_brand_white_10"
+                    android:elevation="1dp">
+
+                    <ImageView
+                        android:id="@+id/drawerBrandLogoImg"
+                        android:layout_width="match_parent"
+                        android:layout_height="match_parent"
+                        android:contentDescription="Antigravity"
+                        android:padding="6dp"
+                        android:scaleType="fitCenter"
+                        android:src="@drawable/ic_launcher_logo" />
+                </FrameLayout>
 
                 <LinearLayout
                     android:layout_width="0dp"
                     android:layout_height="wrap_content"
+                    android:layout_marginStart="9dp"
                     android:layout_weight="1"
                     android:orientation="vertical">
 
                     <TextView
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
-                        android:text="工作区与控制中心"
+                        android:text="Antigravity 远程"
                         android:textColor="@color/agy_text"
-                        android:textSize="15sp"
+                        android:textSize="14sp"
                         android:textStyle="bold" />
 
                     <TextView
                         android:id="@+id/drawerAccountSubtitle"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
+                        android:clickable="true"
                         android:ellipsize="end"
+                        android:focusable="true"
                         android:maxLines="1"
-                        android:text="账号：- · 桌面端"
+                        android:text="桌面端 · 连接正常"
                         android:textColor="@color/agy_text_muted"
-                        android:textSize="12sp" />
+                        android:textSize="11sp" />
                 </LinearLayout>
 
                 <TextView
                     android:id="@+id/btnCloseDrawer"
-                    android:layout_width="32dp"
-                    android:layout_height="32dp"
+                    android:layout_width="30dp"
+                    android:layout_height="30dp"
                     android:background="@drawable/bg_pill_surface2"
                     android:clickable="true"
                     android:focusable="true"
@@ -1094,75 +1153,206 @@
                     android:textSize="12sp" />
             </LinearLayout>
 
-            <!-- 3-Pill Drawer Tab Switcher -->
-            <LinearLayout
+            <View
                 android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="12dp"
-                android:background="@drawable/bg_pill_surface2"
-                android:orientation="horizontal"
-                android:padding="4dp">
+                android:layout_height="1dp"
+                android:background="@color/agy_border" />
 
-                <TextView
-                    android:id="@+id/drawerTabChats"
-                    android:layout_width="0dp"
-                    android:layout_height="wrap_content"
-                    android:layout_weight="1"
-                    android:background="@drawable/bg_pill_surface"
-                    android:clickable="true"
-                    android:focusable="true"
-                    android:gravity="center"
-                    android:paddingVertical="7dp"
-                    android:text="对话"
-                    android:textColor="@color/agy_text"
-                    android:textSize="12sp"
-                    android:textStyle="bold" />
-
-                <TextView
-                    android:id="@+id/drawerTabAutomations"
-                    android:layout_width="0dp"
-                    android:layout_height="wrap_content"
-                    android:layout_weight="1"
-                    android:clickable="true"
-                    android:focusable="true"
-                    android:gravity="center"
-                    android:paddingVertical="7dp"
-                    android:text="⏰ 自动化"
-                    android:textColor="@color/agy_text_muted"
-                    android:textSize="12sp" />
-
-                <TextView
-                    android:id="@+id/drawerTabExtensions"
-                    android:layout_width="0dp"
-                    android:layout_height="wrap_content"
-                    android:layout_weight="1"
-                    android:clickable="true"
-                    android:focusable="true"
-                    android:gravity="center"
-                    android:paddingVertical="7dp"
-                    android:text="🧩 扩展规则"
-                    android:textColor="@color/agy_text_muted"
-                    android:textSize="12sp" />
-            </LinearLayout>
-
-            <androidx.core.widget.NestedScrollView
-                android:id="@+id/drawerContentScroll"
+            <!-- Stacked Views: Depth 0 (Projects + Conversations) / Depth 1 (Automations / Extensions) -->
+            <FrameLayout
                 android:layout_width="match_parent"
                 android:layout_height="0dp"
-                android:layout_marginTop="12dp"
-                android:layout_weight="1"
-                android:scrollbars="none">
+                android:layout_weight="1">
 
+                <!-- Depth 0 Root View -->
                 <LinearLayout
-                    android:id="@+id/drawerContentContainer"
+                    android:id="@+id/drawerRootView"
                     android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:orientation="vertical" />
-            </androidx.core.widget.NestedScrollView>
+                    android:layout_height="match_parent"
+                    android:orientation="vertical">
+
+                    <!-- Search + Primary New Conversation -->
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:gravity="center_vertical"
+                        android:orientation="horizontal"
+                        android:paddingHorizontal="12dp"
+                        android:paddingTop="10dp"
+                        android:paddingBottom="8dp">
+
+                        <EditText
+                            android:id="@+id/drawerSearchInput"
+                            android:layout_width="0dp"
+                            android:layout_height="36dp"
+                            android:layout_weight="1"
+                            android:background="@drawable/bg_surface2_18"
+                            android:hint="搜索项目、分支或历史对话..."
+                            android:inputType="text"
+                            android:maxLines="1"
+                            android:paddingHorizontal="12dp"
+                            android:textColor="@color/agy_text"
+                            android:textColorHint="@color/agy_text_muted"
+                            android:textSize="12sp" />
+
+                        <TextView
+                            android:id="@+id/btnDrawerNewConv"
+                            android:layout_width="wrap_content"
+                            android:layout_height="36dp"
+                            android:layout_marginStart="7dp"
+                            android:background="@drawable/bg_pill_accent"
+                            android:clickable="true"
+                            android:focusable="true"
+                            android:gravity="center"
+                            android:paddingHorizontal="12dp"
+                            android:text="+ 新对话"
+                            android:textColor="@color/agy_on_primary"
+                            android:textSize="12sp"
+                            android:textStyle="bold" />
+                    </LinearLayout>
+
+                    <androidx.core.widget.NestedScrollView
+                        android:id="@+id/drawerMainScroll"
+                        android:layout_width="match_parent"
+                        android:layout_height="0dp"
+                        android:layout_weight="1"
+                        android:paddingHorizontal="12dp"
+                        android:scrollbars="none">
+
+                        <LinearLayout
+                            android:id="@+id/drawerMainContainer"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:orientation="vertical"
+                            android:paddingBottom="12dp" />
+                    </androidx.core.widget.NestedScrollView>
+
+                    <View
+                        android:layout_width="match_parent"
+                        android:layout_height="1dp"
+                        android:background="@color/agy_border" />
+
+                    <!-- Bottom 3-Button Secondary Navigation -->
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:orientation="horizontal"
+                        android:paddingHorizontal="10dp"
+                        android:paddingTop="8dp">
+
+                        <TextView
+                            android:id="@+id/btnNavAutomations"
+                            android:layout_width="0dp"
+                            android:layout_height="36dp"
+                            android:layout_weight="1"
+                            android:background="@drawable/bg_pill_surface2"
+                            android:clickable="true"
+                            android:focusable="true"
+                            android:gravity="center"
+                            android:text="自动化"
+                            android:textColor="@color/agy_text_2"
+                            android:textSize="12sp"
+                            android:textStyle="bold" />
+
+                        <TextView
+                            android:id="@+id/btnNavExtensions"
+                            android:layout_width="0dp"
+                            android:layout_height="36dp"
+                            android:layout_marginStart="6dp"
+                            android:layout_weight="1"
+                            android:background="@drawable/bg_pill_surface2"
+                            android:clickable="true"
+                            android:focusable="true"
+                            android:gravity="center"
+                            android:text="扩展配置"
+                            android:textColor="@color/agy_text_2"
+                            android:textSize="12sp"
+                            android:textStyle="bold" />
+
+                        <TextView
+                            android:id="@+id/btnNavSettings"
+                            android:layout_width="0dp"
+                            android:layout_height="36dp"
+                            android:layout_marginStart="6dp"
+                            android:layout_weight="1"
+                            android:background="@drawable/bg_pill_surface2"
+                            android:clickable="true"
+                            android:focusable="true"
+                            android:gravity="center"
+                            android:text="设置"
+                            android:textColor="@color/agy_text_2"
+                            android:textSize="12sp"
+                            android:textStyle="bold" />
+                    </LinearLayout>
+                </LinearLayout>
+
+                <!-- Depth 1 Subview (Automations or Rules & Plugins) -->
+                <LinearLayout
+                    android:id="@+id/drawerSubView"
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent"
+                    android:background="@color/agy_surface"
+                    android:orientation="vertical"
+                    android:visibility="gone">
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:gravity="center_vertical"
+                        android:orientation="horizontal"
+                        android:paddingHorizontal="12dp"
+                        android:paddingVertical="10dp">
+
+                        <TextView
+                            android:id="@+id/btnDrawerSubBack"
+                            android:layout_width="30dp"
+                            android:layout_height="30dp"
+                            android:background="@drawable/bg_pill_surface2"
+                            android:clickable="true"
+                            android:focusable="true"
+                            android:gravity="center"
+                            android:text="‹"
+                            android:textColor="@color/agy_text"
+                            android:textSize="18sp"
+                            android:textStyle="bold" />
+
+                        <TextView
+                            android:id="@+id/drawerSubTitle"
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_marginStart="10dp"
+                            android:layout_weight="1"
+                            android:text="定时自动化"
+                            android:textColor="@color/agy_text"
+                            android:textSize="13.5sp"
+                            android:textStyle="bold" />
+                    </LinearLayout>
+
+                    <View
+                        android:layout_width="match_parent"
+                        android:layout_height="1dp"
+                        android:background="@color/agy_border" />
+
+                    <androidx.core.widget.NestedScrollView
+                        android:id="@+id/drawerSubScroll"
+                        android:layout_width="match_parent"
+                        android:layout_height="0dp"
+                        android:layout_weight="1"
+                        android:padding="12dp"
+                        android:scrollbars="none">
+
+                        <LinearLayout
+                            android:id="@+id/drawerSubContainer"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:orientation="vertical" />
+                    </androidx.core.widget.NestedScrollView>
+                </LinearLayout>
+            </FrameLayout>
         </LinearLayout>
     </FrameLayout>
 
-    <!-- ================= LAYER 4: FLOATING PILL TOAST ================= -->
+    <!-- ================= LAYER 4: LIGHT FLOATING PILL TOAST ================= -->
     <TextView
         android:id="@+id/topToastText"
         android:layout_width="wrap_content"
@@ -1170,11 +1360,13 @@
         android:layout_gravity="top|center_horizontal"
         android:layout_marginTop="56dp"
         android:background="@drawable/bg_pill_toast"
+        android:elevation="6dp"
         android:maxWidth="320dp"
         android:paddingHorizontal="16dp"
         android:paddingVertical="9dp"
-        android:textColor="@color/agy_on_primary"
+        android:textColor="@color/agy_text"
         android:textSize="12sp"
+        android:textStyle="bold"
         android:visibility="gone" />
 
-</FrameLayout>
+</com.jiannuoc.antigravityremote.EdgeDrawerLayout>

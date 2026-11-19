@@ -2,9 +2,10 @@ package com.jiannuoc.antigravityremote
 
 import android.content.Context
 import android.net.Uri
-import android.util.Base64
 import android.webkit.CookieManager
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -15,78 +16,149 @@ import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.InetSocketAddress
 import java.net.Proxy
+import java.net.URI
 import java.net.URL
+import java.net.URLDecoder
 import java.net.URLEncoder
+import java.util.Base64
 import java.util.UUID
 import javax.net.ssl.HttpsURLConnection
-
-data class SignInStatusResult(
-    val signedIn: Boolean,
-    val needsSignIn: Boolean,
-    val available: Boolean
-)
-
-data class SignInBeginResult(
-    val signedIn: Boolean,
-    val authUrl: String,
-    val mode: String
-)
-
-data class LoopbackPreviewResult(
-    val statusCode: Int,
-    val contentType: String,
-    val bodyText: String,
-    val noListener: Boolean
-)
-
-data class UploadedFileResult(
-    val fileName: String,
-    val relativePath: String,
-    val fullPath: String,
-    val size: Long
-)
-
-data class RemoteModelGroup(
-    val id: String,
-    val label: String,
-    val provider: String,
-    val badge: String,
-    val quotaPct: String,
-    val supportedEfforts: List<String>,
-    val defaultEffort: String,
-    val exactLabelsByEffort: Map<String, String> = emptyMap()
-)
-
-data class RemoteUserStatus(
-    val email: String,
-    val planName: String,
-    val models: List<RemoteModelGroup>,
-    val fetchedAtMs: Long
-)
-
-data class RemoteSidecarInfo(
-    val name: String,
-    val port: Int,
-    val baseUrl: String,
-    val active: Boolean
-)
-
-data class RemoteDirEntry(
-    val name: String,
-    val path: String,
-    val isDirectory: Boolean
-)
-
-data class LocalUserInfo(
-    val homeDirPath: String,
-    val username: String
-)
 
 object AgyApiClient {
     private const val CHUNK_BYTES = 4 * 1024 * 1024
     private const val CONNECT_TIMEOUT_MS = 10_000
     private const val READ_TIMEOUT_MS = 45_000
-    private val EFFORT_SUFFIX_RE = Regex("""\s*\((Low|Medium|High|Minimal|Thinking|Fast|Deep)\)\s*$""", RegexOption.IGNORE_CASE)
+
+    private val EFFORT_SUFFIX_RE = Regex(
+        """\s*\((Low|Medium|High|XHigh|Minimal|Thinking|Fast|Deep)\)\s*$""",
+        RegexOption.IGNORE_CASE
+    )
+    private val WINDOWS_DRIVE_RE = Regex("^([a-zA-Z]):(.*)$")
+    private val URI_WINDOWS_DRIVE_RE = Regex("^/([a-zA-Z]):(.*)$")
+
+    private val authMutex = Mutex()
+    private val cookieSyncLock = Any()
+
+    @Volatile
+    private var cachedSessionCookie: String = ""
+
+    @Volatile
+    private var cachedScopeKey: String = ""
+
+    fun clearSessionCookie() {
+        cachedSessionCookie = ""
+        cachedScopeKey = ""
+        runCatching {
+            val cm = CookieManager.getInstance()
+            cm.removeAllCookies(null)
+            cm.flush()
+        }
+    }
+
+    fun currentSessionCookie(): String = cachedSessionCookie
+
+    private fun scopeKeyFor(state: TunnelState): String =
+        "${state.targetUrl.trimEnd('/')}|${state.selectedPcId.trim()}"
+
+    suspend fun establishSessionCookie(
+        state: TunnelState,
+        forceRefresh: Boolean = false
+    ): Result<String> = withContext(Dispatchers.IO) {
+        authMutex.withLock {
+            runCatching {
+                val scopeKey = scopeKeyFor(state)
+                if (!forceRefresh && cachedSessionCookie.isNotBlank() && cachedScopeKey == scopeKey) {
+                    return@runCatching cachedSessionCookie
+                }
+
+                val launchUrl = if (forceRefresh || state.initialLoadUrl.isBlank()) {
+                    TunnelRepository.buildFreshLaunchUrl(state.selectedPcId)
+                        .ifBlank { state.initialLoadUrl }
+                } else {
+                    state.initialLoadUrl
+                }
+                check(launchUrl.isNotBlank()) { "缺少单点登录地址，请重新连接隧道" }
+                establishSessionCookieSync(state, launchUrl, scopeKey)
+            }
+        }
+    }
+
+    internal fun establishSessionCookieSync(
+        state: TunnelState,
+        launchUrl: String,
+        scopeKey: String = scopeKeyFor(state)
+    ): String {
+        synchronized(cookieSyncLock) {
+            check(state.socksPort > 0) { "WireGuard 隧道尚未启动" }
+            val parsed = URL(launchUrl)
+            val proxy = Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", state.socksPort))
+            val conn = parsed.openConnection(proxy) as HttpURLConnection
+            try {
+                conn.requestMethod = "GET"
+                conn.connectTimeout = CONNECT_TIMEOUT_MS
+                conn.readTimeout = 15_000
+                conn.useCaches = false
+                conn.instanceFollowRedirects = false
+                conn.setRequestProperty("Origin", state.targetUrl.trimEnd('/'))
+                if (conn is HttpsURLConnection) {
+                    val (factory, _) = TunnelRepository.buildTrustManagerAndSslFactory(state.rootCaPem)
+                    conn.sslSocketFactory = factory
+                }
+
+                val code = conn.responseCode
+                val location = conn.getHeaderField("Location").orEmpty()
+                val cookiePair = extractAgySessionCookie(conn)
+                if (cookiePair.isNotBlank()) {
+                    cachedSessionCookie = cookiePair
+                    cachedScopeKey = scopeKey
+                    syncCookieToWebView(state.targetUrl.trimEnd('/'), cookiePair)
+                    return cookiePair
+                }
+                if (location.contains("/__agy/login", ignoreCase = true)) {
+                    throw IllegalStateException("单点登录票据已失效，请重新连接或切换电脑")
+                }
+                if (code in 200..399 && cachedSessionCookie.isNotBlank() && cachedScopeKey == scopeKey) {
+                    return cachedSessionCookie
+                }
+                val errBody = readConnBody(conn, code)
+                throw IllegalStateException(
+                    extractError(errBody, "建立桌面会话 Cookie 失败 (HTTP $code)")
+                )
+            } finally {
+                runCatching { conn.disconnect() }
+            }
+        }
+    }
+
+    private fun extractAgySessionCookie(conn: HttpURLConnection): String {
+        val headers = conn.headerFields ?: return ""
+        for ((key, values) in headers) {
+            if (key != null && key.equals("Set-Cookie", ignoreCase = true)) {
+                for (raw in values.orEmpty()) {
+                    val firstPart = raw.substringBefore(';').trim()
+                    if (firstPart.startsWith("agy_session=") && firstPart.length > "agy_session=".length) {
+                        return firstPart
+                    }
+                }
+            }
+        }
+        return ""
+    }
+
+    private fun syncCookieToWebView(baseUrl: String, cookiePair: String) {
+        runCatching {
+            val cm = CookieManager.getInstance()
+            cm.setAcceptCookie(true)
+            cm.setCookie(baseUrl, "$cookiePair; Path=/; Secure")
+            cm.flush()
+        }
+    }
+
+    private fun isAuthRejected(code: Int, location: String): Boolean {
+        if (code == 401 || code == 403) return true
+        if (code in 300..399 && location.contains("/__agy/login", ignoreCase = true)) return true
+        return false
+    }
 
     suspend fun callConnectRpc(
         state: TunnelState,
@@ -95,7 +167,7 @@ object AgyApiClient {
     ): Result<JSONObject> = withContext(Dispatchers.IO) {
         runCatching {
             val cleanMethod = method.trim().trimStart('/')
-            val (code, body) = requestText(
+            val (code, body) = requestTextWithAutoAuth(
                 state = state,
                 method = "POST",
                 pathAndQuery = "/exa.language_server_pb.LanguageServerService/$cleanMethod",
@@ -109,152 +181,85 @@ object AgyApiClient {
         }
     }
 
-    suspend fun fetchUserStatus(state: TunnelState): Result<RemoteUserStatus> = withContext(Dispatchers.IO) {
-        callConnectRpc(state, "GetUserStatus").mapCatching { resp ->
-            val root = resp.optJSONObject("userStatus") ?: resp
-            val email = root.optString("email", "").trim()
-            val rawPlan = root.optJSONObject("planStatus")
-                ?.optJSONObject("planInfo")
-                ?.optString("planName", "")
-                ?.trim()
-                .orEmpty()
-            val planLabel = if (rawPlan.isNotEmpty()) "$rawPlan · 已激活" else "Antigravity · 已激活"
+    suspend fun requestTextWithAutoAuth(
+        state: TunnelState,
+        method: String,
+        pathAndQuery: String,
+        jsonBody: String? = null,
+        extraHeaders: Map<String, String> = emptyMap()
+    ): Pair<Int, String> = withContext(Dispatchers.IO) {
+        establishSessionCookie(state, forceRefresh = false).getOrThrow()
+        var (code, body, location) = requestTextRaw(state, method, pathAndQuery, jsonBody, extraHeaders)
+        if (isAuthRejected(code, location)) {
+            establishSessionCookie(state, forceRefresh = true).getOrThrow()
+            val retry = requestTextRaw(state, method, pathAndQuery, jsonBody, extraHeaders)
+            code = retry.first
+            body = retry.second
+        }
+        code to body
+    }
 
-            val cfgObj = root.optJSONObject("cascadeModelConfigData")
-            val cfgArr = cfgObj?.optJSONArray("clientModelConfigs") ?: JSONArray()
-            val models = parseModelConfigArray(cfgArr)
-            RemoteUserStatus(
-                email = email,
-                planName = planLabel,
-                models = models,
-                fetchedAtMs = System.currentTimeMillis()
-            )
+    private fun requestTextRaw(
+        state: TunnelState,
+        method: String,
+        pathAndQuery: String,
+        jsonBody: String?,
+        extraHeaders: Map<String, String>
+    ): Triple<Int, String, String> {
+        val conn = openAuthenticatedConnection(state, method, pathAndQuery)
+        try {
+            extraHeaders.forEach { (k, v) -> conn.setRequestProperty(k, v) }
+            if (jsonBody != null) {
+                conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                conn.doOutput = true
+                val bytes = jsonBody.toByteArray(Charsets.UTF_8)
+                conn.setFixedLengthStreamingMode(bytes.size)
+                conn.outputStream.use { it.write(bytes) }
+            }
+            val code = conn.responseCode
+            val location = conn.getHeaderField("Location").orEmpty()
+            val body = readConnBody(conn, code)
+            return Triple(code, body, location)
+        } finally {
+            runCatching { conn.disconnect() }
         }
     }
 
-    suspend fun fetchSidecars(state: TunnelState): Result<List<RemoteSidecarInfo>> = withContext(Dispatchers.IO) {
-        callConnectRpc(state, "GetSidecars").mapCatching { resp ->
-            val arr = resp.optJSONArray("sidecars") ?: JSONArray()
-            buildList {
-                for (i in 0 until arr.length()) {
-                    val obj = arr.optJSONObject(i) ?: continue
-                    val baseUrl = obj.optString("baseUrl", "").trim()
-                    val rawPort = obj.opt("webPort")
-                    var port = (rawPort as? Number)?.toInt() ?: rawPort?.toString()?.trim()?.toIntOrNull() ?: 0
-                    if (port <= 0 && baseUrl.isNotEmpty()) {
-                        port = runCatching { URL(baseUrl).port }.getOrDefault(0)
-                    }
-                    val statusRaw = obj.opt("status")?.toString()?.uppercase().orEmpty()
-                    val active = statusRaw.contains("RUNNING") || statusRaw == "2" || statusRaw == "ACTIVE" || baseUrl.isNotEmpty()
-                    val title = obj.optString("name", "").ifBlank {
-                        if (port > 0) "本地服务端口 :$port" else "Sidecar #${i + 1}"
-                    }
-                    if (port > 0 || baseUrl.isNotEmpty()) {
-                        add(RemoteSidecarInfo(name = title, port = port, baseUrl = baseUrl, active = active))
-                    }
-                }
-            }
+    internal fun openAuthenticatedConnection(
+        state: TunnelState,
+        method: String,
+        pathAndQuery: String,
+        readTimeoutMs: Int = READ_TIMEOUT_MS
+    ): HttpURLConnection {
+        check(state.socksPort > 0) { "WireGuard 隧道尚未启动" }
+        val scopeKey = scopeKeyFor(state)
+        if ((cachedSessionCookie.isBlank() || cachedScopeKey != scopeKey) && state.initialLoadUrl.isNotBlank()) {
+            runCatching { establishSessionCookieSync(state, state.initialLoadUrl, scopeKey) }
         }
-    }
 
-    suspend fun fetchDirectoryEntries(state: TunnelState, dirPath: String): Result<List<RemoteDirEntry>> = withContext(Dispatchers.IO) {
-        val req = JSONObject().apply {
-            put("directoryPath", dirPath)
-            put("path", dirPath)
-        }
-        callConnectRpc(state, "FetchDirectoryContents", req).mapCatching { resp ->
-            val arr = resp.optJSONArray("entries")
-                ?: resp.optJSONArray("items")
-                ?: resp.optJSONArray("files")
-                ?: JSONArray()
-            buildList {
-                for (i in 0 until arr.length()) {
-                    val obj = arr.optJSONObject(i) ?: continue
-                    val fullPath = obj.optString("path", "")
-                        .ifBlank { obj.optString("fullPath", "") }
-                        .ifBlank { fileUriToPath(obj.optString("uri", "")) }
-                        .trim()
-                    val name = obj.optString("name", "").ifBlank {
-                        fullPath.substringAfterLast('\\').substringAfterLast('/')
-                    }
-                    val typeStr = obj.optString("type", "").lowercase()
-                    val isDir = obj.optBoolean("isDirectory", obj.optBoolean("isDir", typeStr == "directory" || typeStr == "dir"))
-                    if (name.isNotEmpty() && fullPath.isNotEmpty()) {
-                        add(RemoteDirEntry(name = name, path = fullPath, isDirectory = isDir))
-                    }
-                }
-            }
-        }
-    }
+        val base = state.targetUrl.trimEnd('/')
+        val path = if (pathAndQuery.startsWith("/")) pathAndQuery else "/$pathAndQuery"
+        val url = URL(base + path)
+        val proxy = Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", state.socksPort))
+        val conn = url.openConnection(proxy) as HttpURLConnection
+        conn.requestMethod = method
+        conn.connectTimeout = CONNECT_TIMEOUT_MS
+        conn.readTimeout = readTimeoutMs
+        conn.useCaches = false
+        conn.instanceFollowRedirects = false
+        conn.setRequestProperty("Origin", base)
 
-    fun fileUriToPath(raw: String): String {
-        val trimmed = raw.trim()
-        if (trimmed.isEmpty()) return ""
-        if (!trimmed.startsWith("file://", ignoreCase = true)) {
-            return trimmed
+        val cookie = cachedSessionCookie.ifBlank {
+            runCatching { CookieManager.getInstance().getCookie(base).orEmpty() }.getOrDefault("")
         }
-        return runCatching {
-            val uri = Uri.parse(trimmed)
-            val auth = uri.authority.orEmpty()
-            val path = Uri.decode(uri.path.orEmpty())
-            if (auth.isNotEmpty() && path.length > 1) {
-                "\\\\$auth${path.replace('/', '\\')}"
-            } else {
-                val winMatch = Regex("^/([a-zA-Z]):(.*)$").matchEntire(path)
-                if (winMatch != null) {
-                    val drive = winMatch.groupValues[1].lowercase()
-                    val rest = winMatch.groupValues[2].replace('/', '\\').ifEmpty { "\\" }
-                    "$drive:$rest"
-                } else {
-                    path.ifEmpty { trimmed }
-                }
-            }
-        }.getOrElse { trimmed }
-    }
-
-    suspend fun fetchLocalUserInfo(state: TunnelState): Result<LocalUserInfo> = withContext(Dispatchers.IO) {
-        callConnectRpc(state, "GetLocalUserInfo", JSONObject()).mapCatching { resp ->
-            LocalUserInfo(
-                homeDirPath = fileUriToPath(resp.optString("homeDirUri", "")),
-                username = resp.optString("username", "").trim()
-            )
+        if (cookie.isNotBlank()) {
+            conn.setRequestProperty("Cookie", cookie)
         }
-    }
-
-    suspend fun fetchGitBranches(state: TunnelState, projectPath: String): Result<List<String>> = withContext(Dispatchers.IO) {
-        runCatching {
-            val clean = projectPath.trim().trimEnd('/', '\\')
-            if (clean.isEmpty()) return@runCatching listOf("main")
-            val sep = if (clean.contains('\\') || Regex("^[a-zA-Z]:").containsMatchIn(clean)) "\\" else "/"
-            val headsPath = "$clean$sep.git${sep}refs${sep}heads"
-            val topEntries = fetchDirectoryEntries(state, headsPath).getOrElse { emptyList() }
-            val collected = LinkedHashSet<String>()
-            val subDirs = mutableListOf<RemoteDirEntry>()
-            for (entry in topEntries) {
-                if (entry.isDirectory) {
-                    subDirs.add(entry)
-                } else if (entry.name.isNotBlank()) {
-                    collected.add(entry.name.trim())
-                }
-            }
-            for (dir in subDirs.take(4)) {
-                val subPath = dir.path.ifBlank { "$headsPath$sep${dir.name}" }
-                val subEntries = fetchDirectoryEntries(state, subPath).getOrElse { emptyList() }
-                for (sub in subEntries) {
-                    if (!sub.isDirectory && sub.name.isNotBlank()) {
-                        collected.add("${dir.name}/${sub.name.trim()}")
-                    }
-                }
-            }
-            if (collected.isEmpty()) {
-                return@runCatching listOf("main")
-            }
-            val ordered = mutableListOf<String>()
-            if (collected.remove("main")) ordered.add("main")
-            if (collected.remove("master")) ordered.add("master")
-            ordered.addAll(collected.sorted())
-            ordered
+        if (conn is HttpsURLConnection) {
+            val (factory, _) = TunnelRepository.buildTrustManagerAndSslFactory(state.rootCaPem)
+            conn.sslSocketFactory = factory
         }
+        return conn
     }
 
     fun parseModelConfigArray(arr: JSONArray): List<RemoteModelGroup> {
@@ -266,8 +271,12 @@ object AgyApiClient {
             var badge: String,
             var quotaPct: String,
             val efforts: LinkedHashSet<String>,
-            var defaultEffort: String,
-            val exactByEffort: LinkedHashMap<String, String>
+            val modelIdByEffort: LinkedHashMap<String, String>,
+            val exactLabelsByEffort: LinkedHashMap<String, String>,
+            val supportsImagesByEffort: LinkedHashMap<String, Boolean>,
+            var supportsImages: Boolean,
+            var recommendedEffort: String,
+            var fallbackModelId: String
         )
 
         val groups = LinkedHashMap<String, MutableGroup>()
@@ -292,23 +301,14 @@ object AgyApiClient {
                     baseLabel.lowercase().replace(Regex("[^a-z0-9.]+"), "-")
                 }
 
+            val supportsImages = item.optBoolean("supportsImages", false)
+            val isRecommended = item.optBoolean("isRecommended", false)
             val quotaFrac = item.optJSONObject("quotaInfo")?.optDouble("remainingFraction", -1.0) ?: -1.0
             val quotaStr = if (quotaFrac in 0.0..1.0) "${(quotaFrac * 100).toInt().coerceIn(0, 100)}%" else ""
 
             val rawBadge = item.optString("tagTitle", "").trim()
-            val badgeZh = localizeBadge(rawBadge, item.optBoolean("isRecommended", false), baseLabel)
+            val badgeZh = localizeBadge(rawBadge, isRecommended, baseLabel)
             val provider = inferProvider(baseLabel)
-
-            val explicitEfforts = mutableListOf<String>()
-            val effArr = item.optJSONArray("supportedEfforts") ?: item.optJSONArray("effortLevels")
-            if (effArr != null) {
-                for (j in 0 until effArr.length()) {
-                    val norm = normalizeEffortKey(effArr.optString(j, ""))
-                    if (norm != null && !explicitEfforts.contains(norm)) {
-                        explicitEfforts.add(norm)
-                    }
-                }
-            }
 
             val existing = groups.getOrPut(baseLabel) {
                 MutableGroup(
@@ -318,33 +318,41 @@ object AgyApiClient {
                     badge = badgeZh,
                     quotaPct = quotaStr,
                     efforts = LinkedHashSet(),
-                    defaultEffort = "",
-                    exactByEffort = LinkedHashMap()
+                    modelIdByEffort = LinkedHashMap(),
+                    exactLabelsByEffort = LinkedHashMap(),
+                    supportsImagesByEffort = LinkedHashMap(),
+                    supportsImages = supportsImages,
+                    recommendedEffort = "",
+                    fallbackModelId = modelId
                 )
             }
             if (existing.badge.isEmpty() && badgeZh.isNotEmpty()) existing.badge = badgeZh
             if (existing.quotaPct.isEmpty() && quotaStr.isNotEmpty()) existing.quotaPct = quotaStr
+            if (supportsImages) existing.supportsImages = true
             if (parsedEffort != null) {
                 existing.efforts.add(parsedEffort)
-                existing.exactByEffort[parsedEffort] = rawLabel
+                existing.modelIdByEffort[parsedEffort] = modelId
+                existing.exactLabelsByEffort[parsedEffort] = rawLabel
+                existing.supportsImagesByEffort[parsedEffort] = supportsImages
+                if (isRecommended) existing.recommendedEffort = parsedEffort
+            } else if (existing.fallbackModelId.isBlank()) {
+                existing.fallbackModelId = modelId
             }
-            explicitEfforts.forEach { existing.efforts.add(it) }
         }
 
+        val effortOrder = listOf("Low", "Medium", "High", "XHigh")
         return groups.values.map { g ->
-            val supported = if (g.efforts.isNotEmpty()) {
-                listOf("Low", "Medium", "High").filter { g.efforts.contains(it) }.ifEmpty { g.efforts.toList() }
-            } else if (g.label.contains("Flash", ignoreCase = true)) {
-                listOf("Low", "Medium")
-            } else {
-                listOf("Low", "Medium", "High")
-            }
-            val defEffort = when {
+            val supported = effortOrder.filter { g.efforts.contains(it) } +
+                g.efforts.filter { !effortOrder.contains(it) }
+            val defaultEffort = when {
+                g.recommendedEffort.isNotBlank() && supported.contains(g.recommendedEffort) -> g.recommendedEffort
                 g.label.contains("Flash", ignoreCase = true) && supported.contains("Low") -> "Low"
                 supported.contains("High") -> "High"
                 supported.contains("Medium") -> "Medium"
-                else -> supported.first()
+                supported.isNotEmpty() -> supported.first()
+                else -> ""
             }
+            val defaultModelId = g.modelIdByEffort[defaultEffort] ?: g.fallbackModelId
             RemoteModelGroup(
                 id = g.id,
                 label = g.label,
@@ -352,8 +360,12 @@ object AgyApiClient {
                 badge = g.badge,
                 quotaPct = g.quotaPct,
                 supportedEfforts = supported,
-                defaultEffort = defEffort,
-                exactLabelsByEffort = g.exactByEffort
+                defaultEffort = defaultEffort,
+                defaultModelId = defaultModelId,
+                supportsImages = g.supportsImages,
+                modelIdByEffort = g.modelIdByEffort.toMap(),
+                exactLabelsByEffort = g.exactLabelsByEffort.toMap(),
+                supportsImagesByEffort = g.supportsImagesByEffort.toMap()
             )
         }
     }
@@ -364,6 +376,7 @@ object AgyApiClient {
             "low", "minimal", "fast" -> "Low"
             "medium", "standard", "balanced" -> "Medium"
             "high", "thinking", "deep" -> "High"
+            "xhigh", "extra_high", "extrahigh" -> "XHigh"
             else -> null
         }
     }
@@ -393,10 +406,109 @@ object AgyApiClient {
         }
     }
 
+    fun fileUriToPath(raw: String): String {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return ""
+        if (!trimmed.startsWith("file://", ignoreCase = true)) {
+            return trimmed
+        }
+        return runCatching {
+            val withoutScheme = trimmed.substring(7)
+            val authority: String
+            val rawPath: String
+            if (withoutScheme.startsWith("/")) {
+                authority = ""
+                rawPath = withoutScheme
+            } else {
+                val slashIdx = withoutScheme.indexOf('/')
+                if (slashIdx > 0) {
+                    authority = withoutScheme.substring(0, slashIdx)
+                    rawPath = withoutScheme.substring(slashIdx)
+                } else {
+                    authority = ""
+                    rawPath = "/$withoutScheme"
+                }
+            }
+            val decoded = URLDecoder.decode(rawPath.replace("+", "%2B"), "UTF-8")
+            if (authority.isNotEmpty() && !authority.equals("localhost", ignoreCase = true)) {
+                "\\\\$authority${decoded.replace('/', '\\')}"
+            } else {
+                val winMatch = URI_WINDOWS_DRIVE_RE.matchEntire(decoded)
+                if (winMatch != null) {
+                    val drive = winMatch.groupValues[1].lowercase()
+                    val rest = winMatch.groupValues[2].replace('/', '\\').ifEmpty { "\\" }
+                    "$drive:$rest"
+                } else {
+                    decoded.ifEmpty { trimmed }
+                }
+            }
+        }.getOrElse { trimmed }
+    }
+
+    fun pathToFileUri(rawPath: String): String {
+        val trimmed = rawPath.trim()
+        if (trimmed.isEmpty()) return ""
+        if (trimmed.startsWith("file://", ignoreCase = true)) return trimmed
+        if (trimmed.startsWith("\\\\")) {
+            val normalized = trimmed.removePrefix("\\\\").replace('\\', '/')
+            val parts = normalized.split('/')
+            if (parts.isNotEmpty()) {
+                val host = parts[0]
+                val rest = parts.drop(1).joinToString("/") { encodePathSegment(it) }
+                return "file://$host/$rest"
+            }
+        }
+        val winMatch = WINDOWS_DRIVE_RE.matchEntire(trimmed)
+        if (winMatch != null) {
+            val drive = winMatch.groupValues[1].lowercase()
+            val rest = winMatch.groupValues[2].replace('\\', '/')
+            val encodedRest = rest.split('/').joinToString("/") { seg ->
+                if (seg.isEmpty()) "" else encodePathSegment(seg)
+            }
+            val leading = if (encodedRest.startsWith("/")) encodedRest else "/$encodedRest"
+            return "file:///$drive:$leading"
+        }
+        val normalizedPosix = trimmed.replace('\\', '/')
+        val encoded = normalizedPosix.split('/').joinToString("/") { seg ->
+            if (seg.isEmpty()) "" else encodePathSegment(seg)
+        }
+        val leading = if (encoded.startsWith("/")) encoded else "/$encoded"
+        return "file://$leading"
+    }
+
+    private fun encodePathSegment(segment: String): String {
+        return URLEncoder.encode(segment, "UTF-8")
+            .replace("+", "%20")
+            .replace("%21", "!")
+            .replace("%27", "'")
+            .replace("%28", "(")
+            .replace("%29", ")")
+            .replace("%7E", "~")
+    }
+
+    fun formatDeepLink(cascadeId: String): String = "agy://c/${cascadeId.trim()}"
+
+    fun parseDeepLink(rawUri: String?): AgyDeepLink? {
+        val trimmed = rawUri?.trim().orEmpty()
+        if (trimmed.isEmpty()) return null
+        val uri = runCatching { URI(trimmed) }.getOrNull() ?: return null
+        if (!uri.scheme.equals("agy", ignoreCase = true)) return null
+        val host = uri.host?.lowercase().orEmpty()
+        val pathParts = uri.path.orEmpty().trim('/').split('/').filter { it.isNotBlank() }
+        return when (host) {
+            "settings" -> AgyDeepLink.Settings
+            "c", "conversation" -> {
+                val id = pathParts.firstOrNull()?.trim().orEmpty()
+                if (id.isNotEmpty()) AgyDeepLink.Conversation(id) else null
+            }
+            else -> null
+        }
+    }
+
     suspend fun readRule(state: TunnelState, path: String): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
             val encoded = URLEncoder.encode(path, "UTF-8")
-            val (code, body) = requestText(
+            val (code, body) = requestTextWithAutoAuth(
                 state = state,
                 method = "GET",
                 pathAndQuery = "/__agy/api/rules/read?path=$encoded"
@@ -414,7 +526,7 @@ object AgyApiClient {
                 put("path", path)
                 put("content", content)
             }.toString()
-            val (code, body) = requestText(
+            val (code, body) = requestTextWithAutoAuth(
                 state = state,
                 method = "POST",
                 pathAndQuery = "/__agy/api/rules/save",
@@ -428,7 +540,7 @@ object AgyApiClient {
 
     suspend fun getSignInStatus(state: TunnelState): Result<SignInStatusResult> = withContext(Dispatchers.IO) {
         runCatching {
-            val (code, body) = requestText(state, "GET", "/__agy/api/signin/status")
+            val (code, body) = requestTextWithAutoAuth(state, "GET", "/__agy/api/signin/status")
             if (code !in 200..299) {
                 throw IllegalStateException(extractError(body, "获取登录状态失败 ($code)"))
             }
@@ -443,7 +555,7 @@ object AgyApiClient {
 
     suspend fun beginSignIn(state: TunnelState): Result<SignInBeginResult> = withContext(Dispatchers.IO) {
         runCatching {
-            val (code, body) = requestText(state, "POST", "/__agy/api/signin/begin", "{}")
+            val (code, body) = requestTextWithAutoAuth(state, "POST", "/__agy/api/signin/begin", "{}")
             if (code !in 200..299) {
                 throw IllegalStateException(extractError(body, "发起 Google 登录失败 ($code)"))
             }
@@ -459,7 +571,7 @@ object AgyApiClient {
     suspend fun completeSignIn(state: TunnelState, pasted: String): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
             val payload = JSONObject().apply { put("pasted", pasted.trim()) }.toString()
-            val (code, body) = requestText(state, "POST", "/__agy/api/signin/complete", payload)
+            val (code, body) = requestTextWithAutoAuth(state, "POST", "/__agy/api/signin/complete", payload)
             if (code !in 200..299) {
                 throw IllegalStateException(extractError(body, "提交登录授权失败 ($code)"))
             }
@@ -469,7 +581,7 @@ object AgyApiClient {
     suspend fun submitOAuthCallback(state: TunnelState, callbackUrl: String): Result<Boolean> = withContext(Dispatchers.IO) {
         runCatching {
             val payload = JSONObject().apply { put("url", callbackUrl.trim()) }.toString()
-            val (code, body) = requestText(state, "POST", "/__agy/api/oauth-callback", payload)
+            val (code, body) = requestTextWithAutoAuth(state, "POST", "/__agy/api/oauth-callback", payload)
             if (code !in 200..299) {
                 throw IllegalStateException(extractError(body, "回调投递失败 ($code)"))
             }
@@ -490,7 +602,7 @@ object AgyApiClient {
                 put("headers", JSONArray())
                 put("bodyBase64", "")
             }.toString()
-            val (code, body) = requestText(state, "POST", "/__agy/api/loopback-fetch", payload)
+            val (code, body) = requestTextWithAutoAuth(state, "POST", "/__agy/api/loopback-fetch", payload)
             if (code !in 200..299) {
                 throw IllegalStateException(extractError(body, "端口预览请求失败 ($code)"))
             }
@@ -508,7 +620,7 @@ object AgyApiClient {
             }
             val b64 = obj.optString("bodyBase64", "")
             val decoded = if (b64.isNotEmpty()) {
-                String(Base64.decode(b64, Base64.DEFAULT), Charsets.UTF_8)
+                String(Base64.getMimeDecoder().decode(b64), Charsets.UTF_8)
             } else {
                 ""
             }
@@ -530,6 +642,7 @@ object AgyApiClient {
         onProgress: (Int) -> Unit
     ): Result<UploadedFileResult> = withContext(Dispatchers.IO) {
         runCatching {
+            establishSessionCookie(state, forceRefresh = false).getOrThrow()
             val totalSize = context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { afd ->
                 afd.length
             } ?: -1L
@@ -547,6 +660,7 @@ object AgyApiClient {
         onProgress: (Int) -> Unit
     ): Result<UploadedFileResult> = withContext(Dispatchers.IO) {
         runCatching {
+            establishSessionCookie(state, forceRefresh = false).getOrThrow()
             uploadFromInputStream(
                 state = state,
                 input = bytes.inputStream(),
@@ -574,15 +688,13 @@ object AgyApiClient {
             0
         }
 
-        // Read first chunk to decide single-shot vs multi-chunk when totalSize is unknown.
         var offset = 0L
         var chunkIdx = 0
         var lastResp: UploadedFileResult? = null
         var firstChunkLen = readFullyUpTo(input, buffer)
         if (firstChunkLen <= 0) {
-            // Empty file upload as 0-byte single chunk
             withContext(Dispatchers.Main) { onProgress(30) }
-            val res = postUploadChunk(state, uploadId, 0, 1, 0L, fileName, projectPath, ByteArray(0))
+            val res = postUploadChunkWithRetry(state, uploadId, 0, 1, 0L, fileName, projectPath, ByteArray(0))
             withContext(Dispatchers.Main) { onProgress(100) }
             return res
         }
@@ -592,18 +704,16 @@ object AgyApiClient {
         } else if (firstChunkLen < buffer.size) {
             1
         } else {
-            // Stream via buffered chunks if unknown size spans > 4 MiB
             val allBytes = ByteArrayOutputStream().apply {
                 write(buffer, 0, firstChunkLen)
-                val rest = input.readBytes()
-                write(rest)
+                write(input.readBytes())
             }.toByteArray()
             return uploadChunkedBytes(state, uploadId, allBytes, fileName, projectPath, onProgress)
         }
 
         while (firstChunkLen > 0) {
             val chunkSlice = if (firstChunkLen == buffer.size) buffer else buffer.copyOf(firstChunkLen)
-            lastResp = postUploadChunk(
+            lastResp = postUploadChunkWithRetry(
                 state = state,
                 uploadId = uploadId,
                 chunkIndex = chunkIdx,
@@ -642,7 +752,7 @@ object AgyApiClient {
             val start = i * CHUNK_BYTES
             val end = minOf(start + CHUNK_BYTES, allBytes.size)
             val slice = allBytes.copyOfRange(start, end)
-            lastResp = postUploadChunk(
+            lastResp = postUploadChunkWithRetry(
                 state = state,
                 uploadId = uploadId,
                 chunkIndex = i,
@@ -658,17 +768,7 @@ object AgyApiClient {
         return lastResp ?: throw IllegalStateException("上传失败")
     }
 
-    private fun readFullyUpTo(input: InputStream, buf: ByteArray): Int {
-        var total = 0
-        while (total < buf.size) {
-            val n = input.read(buf, total, buf.size - total)
-            if (n < 0) break
-            total += n
-        }
-        return total
-    }
-
-    private fun postUploadChunk(
+    private suspend fun postUploadChunkWithRetry(
         state: TunnelState,
         uploadId: String,
         chunkIndex: Int,
@@ -678,6 +778,40 @@ object AgyApiClient {
         projectPath: String,
         data: ByteArray
     ): UploadedFileResult {
+        val first = postUploadChunkRaw(state, uploadId, chunkIndex, totalChunks, chunkOffset, fileName, projectPath, data)
+        if (isAuthRejected(first.code, first.location)) {
+            establishSessionCookie(state, forceRefresh = true).getOrThrow()
+            val second = postUploadChunkRaw(state, uploadId, chunkIndex, totalChunks, chunkOffset, fileName, projectPath, data)
+            return second.toResult(fileName, data.size.toLong())
+        }
+        return first.toResult(fileName, data.size.toLong())
+    }
+
+    private data class UploadRawResp(val code: Int, val location: String, val body: String) {
+        fun toResult(fileName: String, sizeFallback: Long): UploadedFileResult {
+            val obj = runCatching { JSONObject(body) }.getOrElse { JSONObject() }
+            if (code !in 200..299 || !obj.optBoolean("success", false)) {
+                throw IllegalStateException(obj.optString("error").ifBlank { "上传失败 ($code)" })
+            }
+            return UploadedFileResult(
+                fileName = obj.optString("fileName", fileName),
+                relativePath = obj.optString("relativePath", ""),
+                fullPath = obj.optString("fullPath", ""),
+                size = obj.optLong("size", sizeFallback)
+            )
+        }
+    }
+
+    private fun postUploadChunkRaw(
+        state: TunnelState,
+        uploadId: String,
+        chunkIndex: Int,
+        totalChunks: Int,
+        chunkOffset: Long,
+        fileName: String,
+        projectPath: String,
+        data: ByteArray
+    ): UploadRawResp {
         val qs = buildString {
             append("uploadId=").append(URLEncoder.encode(uploadId, "UTF-8"))
             append("&chunkIndex=").append(chunkIndex)
@@ -689,81 +823,44 @@ object AgyApiClient {
             }
         }
         val boundary = "----AgyUpload" + UUID.randomUUID().toString().replace("-", "")
-        val conn = openConnection(state, "POST", "/__agy/api/upload?$qs")
-        conn.setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
-        conn.doOutput = true
-
-        val safeFile = fileName.replace("\"", "_")
-        val header = "--$boundary\r\n" +
-            "Content-Disposition: form-data; name=\"file\"; filename=\"$safeFile\"\r\n" +
-            "Content-Type: application/octet-stream\r\n\r\n"
-        val footer = "\r\n--$boundary--\r\n"
-        val headerBytes = header.toByteArray(Charsets.UTF_8)
-        val footerBytes = footer.toByteArray(Charsets.UTF_8)
-        conn.setFixedLengthStreamingMode(headerBytes.size + data.size + footerBytes.size)
-
-        DataOutputStream(conn.outputStream).use { out ->
-            out.write(headerBytes)
-            out.write(data)
-            out.write(footerBytes)
-            out.flush()
-        }
-
-        val code = conn.responseCode
-        val respText = readConnBody(conn, code)
-        val obj = JSONObject(respText)
-        if (code !in 200..299 || !obj.optBoolean("success", false)) {
-            throw IllegalStateException(obj.optString("error").ifBlank { "上传失败 ($code)" })
-        }
-        return UploadedFileResult(
-            fileName = obj.optString("fileName", fileName),
-            relativePath = obj.optString("relativePath", ""),
-            fullPath = obj.optString("fullPath", ""),
-            size = obj.optLong("size", data.size.toLong())
-        )
-    }
-
-    private fun requestText(
-        state: TunnelState,
-        method: String,
-        pathAndQuery: String,
-        jsonBody: String? = null,
-        extraHeaders: Map<String, String> = emptyMap()
-    ): Pair<Int, String> {
-        val conn = openConnection(state, method, pathAndQuery)
-        extraHeaders.forEach { (k, v) -> conn.setRequestProperty(k, v) }
-        if (jsonBody != null) {
-            conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+        val conn = openAuthenticatedConnection(state, "POST", "/__agy/api/upload?$qs")
+        try {
+            conn.setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
             conn.doOutput = true
-            val bytes = jsonBody.toByteArray(Charsets.UTF_8)
-            conn.setFixedLengthStreamingMode(bytes.size)
-            conn.outputStream.use { it.write(bytes) }
+
+            val safeFile = fileName.replace("\"", "_")
+            val header = "--$boundary\r\n" +
+                "Content-Disposition: form-data; name=\"file\"; filename=\"$safeFile\"\r\n" +
+                "Content-Type: application/octet-stream\r\n\r\n"
+            val footer = "\r\n--$boundary--\r\n"
+            val headerBytes = header.toByteArray(Charsets.UTF_8)
+            val footerBytes = footer.toByteArray(Charsets.UTF_8)
+            conn.setFixedLengthStreamingMode(headerBytes.size + data.size + footerBytes.size)
+
+            DataOutputStream(conn.outputStream).use { out ->
+                out.write(headerBytes)
+                out.write(data)
+                out.write(footerBytes)
+                out.flush()
+            }
+
+            val code = conn.responseCode
+            val location = conn.getHeaderField("Location").orEmpty()
+            val respText = readConnBody(conn, code)
+            return UploadRawResp(code, location, respText)
+        } finally {
+            runCatching { conn.disconnect() }
         }
-        val code = conn.responseCode
-        return code to readConnBody(conn, code)
     }
 
-    internal fun openConnection(state: TunnelState, method: String, pathAndQuery: String): HttpURLConnection {
-        check(state.socksPort > 0) { "WireGuard 隧道尚未启动" }
-        val base = state.targetUrl.trimEnd('/')
-        val path = if (pathAndQuery.startsWith("/")) pathAndQuery else "/$pathAndQuery"
-        val url = URL(base + path)
-        val proxy = Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", state.socksPort))
-        val conn = url.openConnection(proxy) as HttpURLConnection
-        conn.requestMethod = method
-        conn.connectTimeout = CONNECT_TIMEOUT_MS
-        conn.readTimeout = READ_TIMEOUT_MS
-        conn.useCaches = false
-        conn.instanceFollowRedirects = false
-        conn.setRequestProperty("Origin", base)
-        CookieManager.getInstance().getCookie(base)?.takeIf { it.isNotBlank() }?.let { cookie ->
-            conn.setRequestProperty("Cookie", cookie)
+    private fun readFullyUpTo(input: InputStream, buf: ByteArray): Int {
+        var total = 0
+        while (total < buf.size) {
+            val n = input.read(buf, total, buf.size - total)
+            if (n < 0) break
+            total += n
         }
-        if (conn is HttpsURLConnection) {
-            val (factory, _) = TunnelRepository.buildTrustManagerAndSslFactory(state.rootCaPem)
-            conn.sslSocketFactory = factory
-        }
-        return conn
+        return total
     }
 
     private fun readConnBody(conn: HttpURLConnection, code: Int): String {
@@ -776,7 +873,7 @@ object AgyApiClient {
         if (trimmed.isEmpty()) return fallback
         return runCatching {
             val obj = JSONObject(trimmed)
-            obj.optString("error").ifBlank { fallback }
+            obj.optString("message").ifBlank { obj.optString("error") }.ifBlank { fallback }
         }.getOrElse { trimmed.take(200) }
     }
 }

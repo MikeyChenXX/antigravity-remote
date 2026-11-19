@@ -17,6 +17,12 @@ object SecureConfigStore {
     private const val KEY_PINNED_SESSIONS = "pinned_session_ids_json"
     private const val KEY_RULE_PATHS = "saved_rule_paths_json"
     private const val KEY_WORKSPACES = "saved_workspaces_json"
+    private const val KEY_SELECTED_MODEL_ID = "selected_model_id"
+    private const val KEY_SELECTED_EFFORT = "selected_effort"
+    private const val KEY_SELECTED_POLICY = "selected_permission_policy"
+    private const val KEY_SELECTED_WORKSPACE = "selected_workspace"
+    private const val KEY_SELECTED_BRANCH = "selected_branch"
+    private const val KEY_PROJECT_SORT_BY_NAME = "project_sort_by_name"
 
     const val DEFAULT_COORD_SERVER = "47.118.28.43:51821"
     const val DEFAULT_WORKSPACE = "d:\\Antigravity远程"
@@ -122,6 +128,48 @@ object SecureConfigStore {
             saveStringList(context, KEY_WORKSPACES, list)
         }
         return list
+    }
+
+    fun loadSelectedModelId(context: Context): String =
+        openPrefs(context).getString(KEY_SELECTED_MODEL_ID, null)?.trim().orEmpty()
+
+    fun saveSelectedModelId(context: Context, modelId: String) {
+        openPrefs(context).edit().putString(KEY_SELECTED_MODEL_ID, modelId.trim()).apply()
+    }
+
+    fun loadSelectedEffort(context: Context): String =
+        openPrefs(context).getString(KEY_SELECTED_EFFORT, null)?.trim().orEmpty()
+
+    fun saveSelectedEffort(context: Context, effort: String) {
+        openPrefs(context).edit().putString(KEY_SELECTED_EFFORT, effort.trim()).apply()
+    }
+
+    fun loadSelectedPolicy(context: Context): String =
+        openPrefs(context).getString(KEY_SELECTED_POLICY, null)?.trim().orEmpty()
+
+    fun saveSelectedPolicy(context: Context, policy: String) {
+        openPrefs(context).edit().putString(KEY_SELECTED_POLICY, policy.trim()).apply()
+    }
+
+    fun loadSelectedWorkspace(context: Context): String =
+        openPrefs(context).getString(KEY_SELECTED_WORKSPACE, null)?.trim().orEmpty()
+
+    fun saveSelectedWorkspace(context: Context, workspace: String) {
+        openPrefs(context).edit().putString(KEY_SELECTED_WORKSPACE, workspace.trim()).apply()
+    }
+
+    fun loadSelectedBranch(context: Context): String =
+        openPrefs(context).getString(KEY_SELECTED_BRANCH, null)?.trim().orEmpty()
+
+    fun saveSelectedBranch(context: Context, branch: String) {
+        openPrefs(context).edit().putString(KEY_SELECTED_BRANCH, branch.trim()).apply()
+    }
+
+    fun loadProjectSortByName(context: Context): Boolean =
+        openPrefs(context).getBoolean(KEY_PROJECT_SORT_BY_NAME, false)
+
+    fun saveProjectSortByName(context: Context, sortByName: Boolean) {
+        openPrefs(context).edit().putBoolean(KEY_PROJECT_SORT_BY_NAME, sortByName).apply()
     }
 
     fun loadEmbeddedRootCA(context: Context): String {

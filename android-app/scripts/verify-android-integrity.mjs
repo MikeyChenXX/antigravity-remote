@@ -333,20 +333,22 @@ function checkRpcContracts() {
     return;
   }
   const surface = JSON.parse(fs.readFileSync(surfacePath, 'utf8'));
-  const validRpcs = new Set(surface.rpcs.map((r) => r.name));
+  const lsSvc = surface.services?.['exa.language_server_pb.LanguageServerService'] || {};
+  const methodsRaw = lsSvc.methods || lsSvc;
+  const validRpcs = new Set(
+    Array.isArray(methodsRaw) ? methodsRaw.map((r) => r.name || r) : Object.keys(methodsRaw)
+  );
   const rpcFiles = ['AgyApiClient.kt', 'LsRpcClient.kt'].map((n) => path.join(javaDir, n));
+  const httpVerbs = new Set(['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'HEAD']);
   const calledRpcs = new Set();
   for (const f of rpcFiles) {
     if (!fs.existsSync(f)) continue;
     const text = fs.readFileSync(f, 'utf8');
-    for (const m of text.matchAll(/callConnectRpc\([^)]*?,\s*"([A-Z][A-Za-z0-9]+)"/g)) {
-      calledRpcs.add(m[1]);
+    for (const m of text.matchAll(/callConnectRpc\(\s*state\s*,\s*"([A-Z][A-Za-z0-9]+)"/g)) {
+      if (!httpVerbs.has(m[1])) calledRpcs.add(m[1]);
     }
-    for (const m of text.matchAll(/openConnectStream\([^)]*?,\s*"([A-Z][A-Za-z0-9]+)"/g)) {
-      calledRpcs.add(m[1]);
-    }
-    for (const m of text.matchAll(/\$SERVICE_PATH\/([A-Z][A-Za-z0-9]+)/g)) {
-      calledRpcs.add(m[1]);
+    for (const m of text.matchAll(/method\s*=\s*"([A-Z][A-Za-z0-9]+)"/g)) {
+      if (!httpVerbs.has(m[1])) calledRpcs.add(m[1]);
     }
   }
   for (const rpc of calledRpcs) {

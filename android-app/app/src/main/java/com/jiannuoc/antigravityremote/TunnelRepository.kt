@@ -354,6 +354,19 @@ object TunnelRepository {
 
     fun snapshot(): TunnelState = currentState
 
+    suspend fun buildFreshLaunchUrl(pcId: String = ""): String = mutex.withLock {
+        withContext(Dispatchers.IO) {
+            val mgr = manager ?: return@withContext currentState.initialLoadUrl
+            val fresh = runCatching { mgr.buildLaunchURL(pcId) }.getOrNull()
+            if (!fresh.isNullOrBlank()) {
+                currentState = currentState.copy(initialLoadUrl = fresh)
+                fresh
+            } else {
+                currentState.initialLoadUrl
+            }
+        }
+    }
+
     fun parseX509Certificates(pem: String): List<X509Certificate> {
         val clean = pem.trim()
         if (clean.isEmpty()) return emptyList()

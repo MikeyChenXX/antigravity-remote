@@ -46,12 +46,5 @@
                 <data android:scheme="agy" />
             </intent-filter>
         </activity>
-
-        <activity
-            android:name=".PhaseOneActivity"
-            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|uiMode"
-            android:exported="false"
-            android:label="只读会话 POC"
-            android:theme="@style/Theme.AntigravityRemote" />
     </application>
 </manifest>

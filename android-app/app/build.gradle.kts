@@ -11,8 +11,8 @@ android {
         applicationId = "com.jiannuoc.antigravityremote"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2
-        versionName = "3.0.0"
+        versionCode = 3
+        versionName = "3.1.0"
     }
 
     signingConfigs {
@@ -53,6 +53,10 @@ android {
     kotlinOptions {
         jvmTarget = "17"
     }
+
+    testOptions {
+        unitTests.isReturnDefaultValues = true
+    }
 }
 
 dependencies {
@@ -67,4 +71,7 @@ dependencies {
     implementation("androidx.webkit:webkit:1.12.1")
     implementation("androidx.security:security-crypto:1.1.0-alpha06")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
+
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")
 }

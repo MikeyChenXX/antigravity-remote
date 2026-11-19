@@ -1,17 +1,22 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <style name="Theme.AntigravityRemote" parent="Theme.Material3.Light.NoActionBar">
-        <item name="colorPrimary">@color/agy_accent</item>
+        <item name="colorPrimary">@color/agy_graphite</item>
         <item name="colorOnPrimary">@color/agy_on_primary</item>
         <item name="colorSurface">@color/agy_surface</item>
-        <item name="android:windowBackground">@color/agy_bg</item>
-        <item name="android:statusBarColor">@color/agy_bg</item>
-        <item name="android:navigationBarColor">@color/agy_surface</item>
+        <item name="android:windowBackground">@color/agy_canvas</item>
+        <item name="android:statusBarColor">@color/agy_canvas</item>
+        <item name="android:navigationBarColor">@color/agy_shell</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:fontFamily">@font/inter_sans</item>
+        <item name="fontFamily">@font/inter_sans</item>
         <item name="bottomSheetDialogTheme">@style/ThemeOverlay.AntigravityRemote.BottomSheet</item>
     </style>
 
     <style name="ThemeOverlay.AntigravityRemote.BottomSheet" parent="ThemeOverlay.Material3.BottomSheetDialog">
         <item name="bottomSheetStyle">@style/Widget.AntigravityRemote.BottomSheet</item>
+        <item name="android:fontFamily">@font/inter_sans</item>
+        <item name="fontFamily">@font/inter_sans</item>
     </style>
 
     <style name="Widget.AntigravityRemote.BottomSheet" parent="Widget.Material3.BottomSheet.Modal">

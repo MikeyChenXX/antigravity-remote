@@ -1,4 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Antigravity 远程</string>
+    <string name="brand_wordmark">Antigravity</string>
+    <string name="empty_greeting">今天准备构建什么？</string>
+    <string name="composer_hint">给 Antigravity 发送指令，输入 @ 引用文件，/ 触发指令</string>
 </resources>

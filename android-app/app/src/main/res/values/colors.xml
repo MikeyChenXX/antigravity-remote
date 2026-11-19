@@ -1,39 +1,64 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="agy_bg">#F4F6FB</color>
+    <!-- PC Antigravity Light Graphite Palette -->
+    <color name="agy_shell">#ECEDF2</color>
+    <color name="agy_canvas">#F7F8FA</color>
+    <color name="agy_bg">#F7F8FA</color>
     <color name="agy_surface">#FFFFFF</color>
-    <color name="agy_surface_2">#EEF2F8</color>
-    <color name="agy_surface_3">#E2E8F2</color>
+    <color name="agy_surface_subtle">#EFF0F4</color>
+    <color name="agy_surface_hover">#E6E8EF</color>
     <color name="agy_surface_elevated">#FFFFFF</color>
 
-    <color name="agy_border">#120F172A</color>
-    <color name="agy_border_strong">#1F0F172A</color>
+    <!-- Hairline Borders -->
+    <color name="agy_border">#171C202E</color>
+    <color name="agy_border_strong">#291C202E</color>
+    <color name="agy_divider">#141C202E</color>
 
-    <color name="agy_text">#0F172A</color>
-    <color name="agy_text_2">#334155</color>
-    <color name="agy_text_muted">#64748B</color>
+    <!-- Ink Hierarchy -->
+    <color name="agy_text">#1E212B</color>
+    <color name="agy_text_2">#4B5263</color>
+    <color name="agy_text_muted">#848B9C</color>
     <color name="agy_on_primary">#FFFFFF</color>
 
-    <color name="agy_primary">#2563EB</color>
-    <color name="agy_accent">#2563EB</color>
-    <color name="agy_accent_soft">#1A2563EB</color>
-    <color name="agy_accent_text">#1D4ED8</color>
+    <!-- Graphite Primary Action & Accent -->
+    <color name="agy_graphite">#34394A</color>
+    <color name="agy_graphite_pressed">#252936</color>
+    <color name="agy_graphite_soft">#1434394A</color>
+    <color name="agy_primary">#34394A</color>
+    <color name="agy_accent">#34394A</color>
+    <color name="agy_accent_soft">#1434394A</color>
+    <color name="agy_accent_text">#2B3040</color>
 
-    <color name="agy_purple">#7C3AED</color>
-    <color name="agy_purple_soft">#1A7C3AED</color>
-    <color name="agy_purple_text">#6D28D9</color>
+    <!-- Code & Inline Chips (PC Lavender Slate) -->
+    <color name="agy_code_bg">#F1F2F7</color>
+    <color name="agy_code_text">#272B38</color>
+    <color name="agy_inline_code_bg">#EBEDF5</color>
+    <color name="agy_inline_code_text">#434966</color>
 
-    <color name="agy_green">#059669</color>
-    <color name="agy_green_soft">#1C059669</color>
+    <!-- Restrained Semantic Accents -->
+    <color name="agy_green">#16A34A</color>
+    <color name="agy_green_text">#15803D</color>
+    <color name="agy_green_soft">#1A16A34A</color>
 
-    <color name="agy_amber">#D97706</color>
-    <color name="agy_amber_soft">#1CD97706</color>
+    <color name="agy_amber">#B45309</color>
+    <color name="agy_amber_dot">#D97706</color>
+    <color name="agy_amber_soft">#1AD97706</color>
 
     <color name="agy_error">#DC2626</color>
-    <color name="agy_error_soft">#1ADC2626</color>
+    <color name="agy_error_text">#991B1B</color>
+    <color name="agy_error_soft">#17DC2626</color>
 
-    <color name="agy_scrim">#420F172A</color>
-    <color name="agy_code_bg">#F1F5FB</color>
-    <color name="agy_code_text">#1E293B</color>
-    <color name="agy_toast_bg">#F5FFFFFF</color>
+    <!-- Diff Highlighting -->
+    <color name="agy_diff_add_bg">#1A16A34A</color>
+    <color name="agy_diff_add_text">#166534</color>
+    <color name="agy_diff_del_bg">#17DC2626</color>
+    <color name="agy_diff_del_text">#991B1B</color>
+    <color name="agy_diff_hunk_bg">#EEF0F6</color>
+    <color name="agy_diff_hunk_text">#5A6275</color>
+
+    <!-- Find Highlight & Overlays -->
+    <color name="agy_find_highlight">#4DF59E0B</color>
+    <color name="agy_scrim">#3D141824</color>
+    <color name="agy_toast_bg">#F21E212B</color>
+    <color name="agy_toast_text">#FFFFFF</color>
 </resources>

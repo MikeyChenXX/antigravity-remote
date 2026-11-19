@@ -176,7 +176,7 @@ function checkKotlin({ strictLegacyRemoval = false } = {}) {
     'PhaseOneAdapters',
   ];
   const skipLegacyInPhase = !strictLegacyRemoval
-    ? new Set([...bannedLegacyClasses.map((c) => `${c}.kt`), 'MainActivity.kt', 'MarkdownView.kt'])
+    ? new Set([...bannedLegacyClasses.map((c) => `${c}.kt`), 'MainActivity.kt'])
     : new Set();
   const bannedIconsRe = /"[☰◫⋯▸▾✕]"/;
 

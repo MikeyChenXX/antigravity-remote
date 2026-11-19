@@ -277,23 +277,23 @@ function checkKotlin({ strictLegacyRemoval = false } = {}) {
 
     if (!isMainSrc) continue;
 
-    // Check R.* references
-    for (const m of text.matchAll(/\bR\.id\.([a-zA-Z0-9_]+)/g)) {
+    // Check local app R.* references (skip qualified library refs like com.google.android.material.R.id.*)
+    for (const m of text.matchAll(/(?<![.\w])R\.id\.([a-zA-Z0-9_]+)/g)) {
       if (!resIds.has(m[1])) errors.push(`Unresolved R.id.${m[1]} in ${rel}`);
     }
-    for (const m of text.matchAll(/\bR\.color\.([a-zA-Z0-9_]+)/g)) {
+    for (const m of text.matchAll(/(?<![.\w])R\.color\.([a-zA-Z0-9_]+)/g)) {
       if (!resColors.has(m[1])) errors.push(`Unresolved R.color.${m[1]} in ${rel}`);
     }
-    for (const m of text.matchAll(/\bR\.drawable\.([a-zA-Z0-9_]+)/g)) {
+    for (const m of text.matchAll(/(?<![.\w])R\.drawable\.([a-zA-Z0-9_]+)/g)) {
       if (!resDrawables.has(m[1])) errors.push(`Unresolved R.drawable.${m[1]} in ${rel}`);
     }
-    for (const m of text.matchAll(/\bR\.font\.([a-zA-Z0-9_]+)/g)) {
+    for (const m of text.matchAll(/(?<![.\w])R\.font\.([a-zA-Z0-9_]+)/g)) {
       if (!resFonts.has(m[1])) errors.push(`Unresolved R.font.${m[1]} in ${rel}`);
     }
-    for (const m of text.matchAll(/\bR\.layout\.([a-zA-Z0-9_]+)/g)) {
+    for (const m of text.matchAll(/(?<![.\w])R\.layout\.([a-zA-Z0-9_]+)/g)) {
       if (!resLayouts.has(m[1])) errors.push(`Unresolved R.layout.${m[1]} in ${rel}`);
     }
-    for (const m of text.matchAll(/\bR\.string\.([a-zA-Z0-9_]+)/g)) {
+    for (const m of text.matchAll(/(?<![.\w])R\.string\.([a-zA-Z0-9_]+)/g)) {
       if (!resStrings.has(m[1])) errors.push(`Unresolved R.string.${m[1]} in ${rel}`);
     }
 

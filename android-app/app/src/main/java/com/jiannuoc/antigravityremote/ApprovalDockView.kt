@@ -483,8 +483,14 @@ class ApprovalDockView(
             )
         }
         row.addView(
+            AgyStyle.createPillButton(ctx, "取消", destructive = true) {
+                onSubmitDecision(item, InteractionDecision.Elicitation(action = "cancel"))
+            },
+            marginEndParams(ctx, 8)
+        )
+        row.addView(
             AgyStyle.createPillButton(ctx, "确认继续", primary = true) {
-                onSubmitDecision(item, InteractionDecision.Approval(confirm = true))
+                onSubmitDecision(item, InteractionDecision.Elicitation(action = "accept"))
             }
         )
         card.addView(row)

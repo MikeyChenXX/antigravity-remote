@@ -96,6 +96,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         override fun onStart(owner: LifecycleOwner) {
+            controller.markForeground()
             if (!appWasBackgrounded) return
             appWasBackgrounded = false
             if (TunnelRepository.hasSavedConfig(this@MainActivity)) {
@@ -228,7 +229,11 @@ class MainActivity : AppCompatActivity() {
             },
             onOpenArtifactUri = { uri ->
                 val st = controller.currentState()
-                val idx = st.artifacts.indexOfFirst { it.absoluteUri == uri }
+                val targetPath = AgyApiClient.fileUriToPath(uri)
+                val idx = st.artifacts.indexOfFirst {
+                    it.absoluteUri.equals(uri, ignoreCase = true) ||
+                        (targetPath.isNotBlank() && AgyApiClient.fileUriToPath(it.absoluteUri).equals(targetPath, ignoreCase = true))
+                }
                 AuxPaneSheets.showArtifactReader(
                     activity = this,
                     scope = lifecycleScope,

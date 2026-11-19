@@ -62,23 +62,28 @@ object AgyApiClient {
 
     suspend fun establishSessionCookie(
         state: TunnelState,
-        forceRefresh: Boolean = false
+        forceRefresh: Boolean = false,
+        failedCookie: String? = null
     ): Result<String> = withContext(Dispatchers.IO) {
         authMutex.withLock {
             runCatching {
                 val scopeKey = scopeKeyFor(state)
-                if (!forceRefresh && cachedSessionCookie.isNotBlank() && cachedScopeKey == scopeKey) {
+                val cachedValid = cachedSessionCookie.isNotBlank() && cachedScopeKey == scopeKey
+                if (cachedValid && (!forceRefresh || (failedCookie != null && cachedSessionCookie != failedCookie))) {
                     return@runCatching cachedSessionCookie
                 }
 
-                val launchUrl = if (forceRefresh || state.initialLoadUrl.isBlank()) {
-                    TunnelRepository.buildFreshLaunchUrl(state.selectedPcId)
-                        .ifBlank { state.initialLoadUrl }
-                } else {
-                    state.initialLoadUrl
+                if (!forceRefresh && state.initialLoadUrl.isNotBlank()) {
+                    val firstTry = runCatching {
+                        establishSessionCookieSync(state, state.initialLoadUrl, scopeKey)
+                    }
+                    if (firstTry.isSuccess) return@runCatching firstTry.getOrThrow()
                 }
-                check(launchUrl.isNotBlank()) { "缺少单点登录地址，请重新连接隧道" }
-                establishSessionCookieSync(state, launchUrl, scopeKey)
+
+                val freshUrl = TunnelRepository.buildFreshLaunchUrl(state.selectedPcId)
+                    .ifBlank { state.initialLoadUrl }
+                check(freshUrl.isNotBlank()) { "缺少单点登录地址，请重新连接隧道" }
+                establishSessionCookieSync(state, freshUrl, scopeKey)
             }
         }
     }
@@ -188,10 +193,10 @@ object AgyApiClient {
         jsonBody: String? = null,
         extraHeaders: Map<String, String> = emptyMap()
     ): Pair<Int, String> = withContext(Dispatchers.IO) {
-        establishSessionCookie(state, forceRefresh = false).getOrThrow()
+        val usedCookie = establishSessionCookie(state, forceRefresh = false).getOrThrow()
         var (code, body, location) = requestTextRaw(state, method, pathAndQuery, jsonBody, extraHeaders)
         if (isAuthRejected(code, location)) {
-            establishSessionCookie(state, forceRefresh = true).getOrThrow()
+            establishSessionCookie(state, forceRefresh = true, failedCookie = usedCookie).getOrThrow()
             val retry = requestTextRaw(state, method, pathAndQuery, jsonBody, extraHeaders)
             code = retry.first
             body = retry.second
@@ -232,11 +237,6 @@ object AgyApiClient {
         readTimeoutMs: Int = READ_TIMEOUT_MS
     ): HttpURLConnection {
         check(state.socksPort > 0) { "WireGuard 隧道尚未启动" }
-        val scopeKey = scopeKeyFor(state)
-        if ((cachedSessionCookie.isBlank() || cachedScopeKey != scopeKey) && state.initialLoadUrl.isNotBlank()) {
-            runCatching { establishSessionCookieSync(state, state.initialLoadUrl, scopeKey) }
-        }
-
         val base = state.targetUrl.trimEnd('/')
         val path = if (pathAndQuery.startsWith("/")) pathAndQuery else "/$pathAndQuery"
         val url = URL(base + path)
@@ -778,9 +778,10 @@ object AgyApiClient {
         projectPath: String,
         data: ByteArray
     ): UploadedFileResult {
+        val usedCookie = cachedSessionCookie
         val first = postUploadChunkRaw(state, uploadId, chunkIndex, totalChunks, chunkOffset, fileName, projectPath, data)
         if (isAuthRejected(first.code, first.location)) {
-            establishSessionCookie(state, forceRefresh = true).getOrThrow()
+            establishSessionCookie(state, forceRefresh = true, failedCookie = usedCookie).getOrThrow()
             val second = postUploadChunkRaw(state, uploadId, chunkIndex, totalChunks, chunkOffset, fileName, projectPath, data)
             return second.toResult(fileName, data.size.toLong())
         }

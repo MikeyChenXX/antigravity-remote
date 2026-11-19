@@ -5,7 +5,9 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Matrix
 import android.graphics.Typeface
+import android.media.ExifInterface
 import android.net.Uri
 import android.provider.OpenableColumns
 import android.text.SpannableStringBuilder
@@ -313,13 +315,27 @@ object AgyStyle {
                 BitmapFactory.decodeStream(it, null, decodeOpts)
             } ?: throw IllegalStateException("图片解码失败")
 
-            val scaled = try {
-                val curMax = max(decoded.width, decoded.height)
-                if (curMax > maxEdge) {
-                    val scale = maxEdge.toFloat() / curMax.toFloat()
-                    val dstW = (decoded.width * scale).roundToInt().coerceAtLeast(1)
-                    val dstH = (decoded.height * scale).roundToInt().coerceAtLeast(1)
-                    Bitmap.createScaledBitmap(decoded, dstW, dstH, true).also {
+            val orientation = runCatching {
+                context.contentResolver.openInputStream(uri)?.use { stream ->
+                    ExifInterface(stream).getAttributeInt(
+                        ExifInterface.TAG_ORIENTATION,
+                        ExifInterface.ORIENTATION_NORMAL
+                    )
+                } ?: ExifInterface.ORIENTATION_NORMAL
+            }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+
+            val oriented = try {
+                val matrix = Matrix()
+                when (orientation) {
+                    ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
+                    ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
+                    ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
+                    ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.postScale(-1f, 1f)
+                    ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.postScale(1f, -1f)
+                    else -> Unit
+                }
+                if (!matrix.isIdentity) {
+                    Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, matrix, true).also {
                         if (it !== decoded) decoded.recycle()
                     }
                 } else {
@@ -327,6 +343,23 @@ object AgyStyle {
                 }
             } catch (t: Throwable) {
                 decoded.recycle()
+                throw t
+            }
+
+            val scaled = try {
+                val curMax = max(oriented.width, oriented.height)
+                if (curMax > maxEdge) {
+                    val scale = maxEdge.toFloat() / curMax.toFloat()
+                    val dstW = (oriented.width * scale).roundToInt().coerceAtLeast(1)
+                    val dstH = (oriented.height * scale).roundToInt().coerceAtLeast(1)
+                    Bitmap.createScaledBitmap(oriented, dstW, dstH, true).also {
+                        if (it !== oriented) oriented.recycle()
+                    }
+                } else {
+                    oriented
+                }
+            } catch (t: Throwable) {
+                oriented.recycle()
                 throw t
             }
 

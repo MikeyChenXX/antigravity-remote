@@ -629,6 +629,14 @@ object LsRpcClient {
                 is InteractionDecision.Mcp -> {
                     put("mcp", JSONObject().put("confirm", decision.confirm))
                 }
+                is InteractionDecision.Elicitation -> {
+                    put(
+                        "elicitation",
+                        JSONObject()
+                            .put("action", decision.action)
+                            .put("contentJson", decision.contentJson)
+                    )
+                }
             }
         }
         val req = JSONObject()
@@ -1299,7 +1307,9 @@ object LsRpcClient {
         var localInput: InputStream? = null
         var localConnection: HttpURLConnection? = null
         try {
-            runBlocking { AgyApiClient.establishSessionCookie(state, forceRefresh = false) }
+            var usedCookie = runBlocking {
+                AgyApiClient.establishSessionCookie(state, forceRefresh = false)
+            }.getOrDefault(AgyApiClient.currentSessionCookie())
             var attempt = 0
             while (!handle.closed) {
                 attempt++
@@ -1326,7 +1336,9 @@ object LsRpcClient {
                 val location = conn.getHeaderField("Location").orEmpty()
                 if (attempt == 1 && (code == 401 || code == 403 || (code in 300..399 && location.contains("/__agy/login", ignoreCase = true)))) {
                     runCatching { conn.disconnect() }
-                    runBlocking { AgyApiClient.establishSessionCookie(state, forceRefresh = true) }.getOrThrow()
+                    usedCookie = runBlocking {
+                        AgyApiClient.establishSessionCookie(state, forceRefresh = true, failedCookie = usedCookie)
+                    }.getOrThrow()
                     continue
                 }
                 if (code !in 200..299) {
@@ -1483,7 +1495,7 @@ object LsRpcClient {
         )
     }
 
-    private fun parseAgentStateFrame(fallbackConversationId: String, update: JSONObject): LsAgentStateFrame {
+    internal fun parseAgentStateFrame(fallbackConversationId: String, update: JSONObject): LsAgentStateFrame {
         val convId = update.optString("conversationId", "").trim().ifBlank { fallbackConversationId }
         val trajectoryId = update.optString("trajectoryId", "").trim()
         val mainUpdate = update.optJSONObject("mainTrajectoryUpdate")
@@ -1562,6 +1574,7 @@ object LsRpcClient {
             trajectoryId = trajectoryId,
             status = update.optString("status", "").trim(),
             fullyIdle = update.optBoolean("fullyIdle", false),
+            hasMainTrajectoryUpdate = mainUpdate != null,
             steps = steps,
             waitingSteps = waitingSteps,
             artifactUpdates = artifactUpdates,

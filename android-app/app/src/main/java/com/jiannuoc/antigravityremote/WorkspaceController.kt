@@ -94,6 +94,7 @@ class WorkspaceController(
         private const val MAP_THROTTLE_MS = 250L
     }
 
+    @Volatile
     private var state = WorkspaceUiState(
         sortProjectsByName = SecureConfigStore.loadProjectSortByName(context),
         activeWorkspacePath = SecureConfigStore.loadSelectedWorkspace(context),
@@ -107,19 +108,27 @@ class WorkspaceController(
     private val fileDiffMap = TreeMap<Int, LsFileDiff>()
     private val bgTaskMap = TreeMap<Int, LsBackgroundTask>()
     private val subMap = LinkedHashMap<String, LsSubtrajectoryState>()
+    @Volatile
     private var explicitWaitingSteps: List<LsStep> = emptyList()
+    @Volatile
     private var optimisticUserItem: TimelineItem.User? = null
 
+    @Volatile
     private var oldestLoadedStepIndex: Int = 0
     private var summaryStreamHandle: LsStreamHandle? = null
     private var summaryReconnectJob: Job? = null
     private var activeStreamHandle: LsStreamHandle? = null
     private var activeReconnectJob: Job? = null
     private var mapThrottleJob: Job? = null
+    @Volatile
     private var isForeground: Boolean = true
     private var pendingDeepLinkCascadeId: String? = null
 
     fun currentState(): WorkspaceUiState = state
+
+    fun markForeground() {
+        isForeground = true
+    }
 
     fun queuePendingDeepLink(cascadeId: String) {
         if (state.tunnelState.isRunning && AgyApiClient.currentSessionCookie().isNotBlank()) {
@@ -130,6 +139,7 @@ class WorkspaceController(
     }
 
     fun onTunnelConnected(tunnelState: TunnelState) {
+        isForeground = true
         updateState { it.copy(tunnelState = tunnelState, connectionError = null) }
         scope.launch {
             val authRes = AgyApiClient.establishSessionCookie(tunnelState, forceRefresh = false)
@@ -478,12 +488,19 @@ class WorkspaceController(
 
         scope.launch {
             // Load initial tail page + artifacts + file diffs in parallel
-            val pageRes = LsRpcClient.getSteps(ts, cleanId, startIndex)
+            var effectiveStartIndex = startIndex
+            var pageRes = LsRpcClient.getSteps(ts, cleanId, startIndex)
             if (state.activeCascadeId != cleanId) return@launch
+            if (pageRes.isSuccess && pageRes.getOrNull()?.steps.isNullOrEmpty() && startIndex > 0) {
+                effectiveStartIndex = 0
+                oldestLoadedStepIndex = 0
+                pageRes = LsRpcClient.getSteps(ts, cleanId, 0)
+                if (state.activeCascadeId != cleanId) return@launch
+            }
             pageRes.onSuccess { page ->
                 synchronized(stepMap) {
                     page.steps.forEach { stepMap[it.index] = it }
-                    val minIdx = stepMap.firstKeyOrNull() ?: startIndex
+                    val minIdx = stepMap.firstKeyOrNull() ?: effectiveStartIndex
                     oldestLoadedStepIndex = minOf(oldestLoadedStepIndex, minIdx)
                 }
                 remapTimelineNow()
@@ -558,7 +575,9 @@ class WorkspaceController(
                 }
             }
         }
-        explicitWaitingSteps = frame.waitingSteps
+        if (frame.hasMainTrajectoryUpdate) {
+            explicitWaitingSteps = frame.waitingSteps
+        }
 
         var artifactsDirty = false
         if (frame.artifactUpdates.isNotEmpty() || frame.artifactTotalLength >= 0) {
@@ -607,14 +626,21 @@ class WorkspaceController(
             subDirty = true
         }
 
-        val runningNow = !frame.fullyIdle && (
-            frame.status.uppercase().contains("RUNNING") ||
-                frame.status.uppercase().contains("BUSY")
-            )
+        val hasWaitingStepUpdate = frame.steps.any {
+            it.status.equals("CORTEX_STEP_STATUS_WAITING", ignoreCase = true)
+        }
 
         scope.launch(Dispatchers.Main) {
             if (state.activeCascadeId != frame.conversationId) return@launch
             updateState { cur ->
+                val runningNow = when {
+                    frame.fullyIdle -> false
+                    frame.status.isNotBlank() -> {
+                        val up = frame.status.uppercase()
+                        up.contains("RUNNING") || up.contains("BUSY")
+                    }
+                    else -> cur.isRunning
+                }
                 cur.copy(
                     activeTrajectoryId = frame.trajectoryId.ifBlank { cur.activeTrajectoryId },
                     isRunning = runningNow,
@@ -624,7 +650,7 @@ class WorkspaceController(
                     subtrajectories = if (subDirty) synchronized(subMap) { subMap.values.toList() } else cur.subtrajectories
                 )
             }
-            if (frame.fullyIdle || frame.waitingSteps.isNotEmpty()) {
+            if (frame.fullyIdle || frame.waitingSteps.isNotEmpty() || hasWaitingStepUpdate) {
                 remapTimelineNow()
             } else {
                 scheduleThrottledRemap()
@@ -994,6 +1020,13 @@ class WorkspaceController(
                 lastKeptStepIndex = prep.lastKeptStepIndex,
                 conversationOnly = conversationOnly
             ).onSuccess {
+                synchronized(summaryMap) {
+                    summaryMap[prep.cascadeId]?.let { existing ->
+                        summaryMap[prep.cascadeId] = existing.copy(
+                            stepCount = (prep.lastKeptStepIndex + 1).coerceAtLeast(0)
+                        )
+                    }
+                }
                 onPrefillComposer(prep.prefillText)
                 openConversation(prep.cascadeId, silent = true)
                 onToast(if (conversationOnly) "已撤回对话记录" else "已撤回对话并回滚代码改动")

@@ -473,8 +473,8 @@ class MarkdownView(context: Context) : LinearLayout(context) {
     private fun inline(text: String): CharSequence {
         val builder = SpannableStringBuilder(text)
         val monoFace = AgyStyle.monoRegular(context)
-        val inlineBg = color(context, R.color.agy_inline_code_bg)
-        val inlineFg = color(context, R.color.agy_inline_code_text)
+        val inlineBg = color(R.color.agy_inline_code_bg)
+        val inlineFg = color(R.color.agy_inline_code_text)
 
         applyPattern(builder, INLINE_CODE_RE, 0, 1) { start, end ->
             builder.setSpan(CustomTypefaceSpan(monoFace), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
@@ -493,7 +493,7 @@ class MarkdownView(context: Context) : LinearLayout(context) {
         val q = highlightQuery
         if (q.isEmpty()) return builder
         val text = builder.toString()
-        val hlBg = color(context, R.color.agy_find_highlight)
+        val hlBg = color(R.color.agy_find_highlight)
         var startIdx = 0
         while (startIdx < text.length) {
             val found = text.indexOf(q, startIdx, ignoreCase = true)

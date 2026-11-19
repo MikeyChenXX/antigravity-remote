@@ -309,6 +309,12 @@ function checkKotlin({ strictLegacyRemoval = false } = {}) {
       if (/#2563EB/i.test(text)) {
         errors.push(`Legacy blue hex #2563EB found in ${rel}`);
       }
+      if (/\bsingleLine\s*=/.test(text)) {
+        errors.push(`Unresolved synthetic EditText/TextView property 'singleLine =' (use setSingleLine(true)) in ${rel}`);
+      }
+      if (path.basename(f) === 'MarkdownView.kt' && /(?<![.\w])color\(\s*context\s*,/.test(text)) {
+        errors.push(`Wrong 2-arg call color(context, ...) on 1-arg MarkdownView.color(resId) in ${rel}`);
+      }
     }
   }
 

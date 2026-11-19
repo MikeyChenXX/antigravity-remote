@@ -259,6 +259,7 @@ data class LsAgentStateFrame(
     val trajectoryId: String,
     val status: String,
     val fullyIdle: Boolean,
+    val hasMainTrajectoryUpdate: Boolean = true,
     val steps: List<LsStep>,
     val waitingSteps: List<LsStep>,
     val artifactUpdates: Map<Int, LsArtifactSnapshot> = emptyMap(),
@@ -386,6 +387,7 @@ sealed class InteractionDecision {
 
     data class Approval(val confirm: Boolean) : InteractionDecision()
     data class Mcp(val confirm: Boolean) : InteractionDecision()
+    data class Elicitation(val action: String, val contentJson: String = "{}") : InteractionDecision()
 }
 
 data class LsSlashCommand(
@@ -463,7 +465,7 @@ data class LsSidecarItem(
     val restartPolicy: String
 ) {
     val isRunning: Boolean
-        get() = status.uppercase().contains("RUNNING") || status == "2"
+        get() = status.uppercase().contains("RUNNING") || status == "1"
 
     val isAutomation: Boolean
         get() = !hasWebUi && pluginPath.isBlank()

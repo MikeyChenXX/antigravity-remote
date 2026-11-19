@@ -101,7 +101,7 @@ object ComposerAndSettingsSheets {
             }
             typeface = AgyStyle.interRegular(activity)
             textSize = 13f
-            singleLine = true
+            setSingleLine(true)
             setTextColor(AgyStyle.color(activity, R.color.agy_text))
             setHintTextColor(AgyStyle.color(activity, R.color.agy_text_muted))
             setBackgroundResource(R.drawable.bg_card_surface)
@@ -575,24 +575,26 @@ object ComposerAndSettingsSheets {
 
         val dialog = BottomSheetDialog(activity)
         var currentDir = startDir
+        lateinit var pathInput: EditText
         val (root, body) = AgyStyle.createSheetShell(
             context = activity,
             title = "添加桌面项目目录",
             subtitle = "浏览或直接输入绝对路径",
             rightActionLabel = "添加此目录",
             onRightAction = {
-                if (currentDir.isNotBlank()) {
-                    controller.addTrackedWorkspace(currentDir)
+                val targetDir = pathInput.text?.toString()?.trim().orEmpty().ifBlank { currentDir }
+                if (targetDir.isNotBlank()) {
+                    controller.addTrackedWorkspace(targetDir)
                     dialog.dismiss()
                 }
             }
         )
 
-        val pathInput = EditText(activity).apply {
+        pathInput = EditText(activity).apply {
             setText(currentDir)
             typeface = AgyStyle.monoRegular(activity)
             textSize = 12.5f
-            singleLine = true
+            setSingleLine(true)
             setBackgroundResource(R.drawable.bg_card_surface)
             setPadding(AgyStyle.dp(activity, 10), AgyStyle.dp(activity, 8), AgyStyle.dp(activity, 10), AgyStyle.dp(activity, 8))
         }
@@ -1004,7 +1006,8 @@ object ComposerAndSettingsSheets {
                     title = "桌面端 Google 授权",
                     subtitle = "完成后自动回传授权票据至桌面",
                     targetUrlOrPath = target,
-                    useTunnelProxy = !target.startsWith("http", ignoreCase = true),
+                    useTunnelProxy = !target.startsWith("http", ignoreCase = true) ||
+                        target.startsWith(ts.targetUrl.trimEnd('/'), ignoreCase = true),
                     interceptOAuthCallback = true,
                     onToast = onToast,
                     onDismissed = { controller.refreshAll() }

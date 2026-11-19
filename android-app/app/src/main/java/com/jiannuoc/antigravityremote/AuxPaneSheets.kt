@@ -20,6 +20,8 @@ import com.google.android.material.bottomsheet.BottomSheetBehavior
 import com.google.android.material.bottomsheet.BottomSheetDialog
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.util.TreeMap
 import java.util.UUID
 
@@ -55,7 +57,7 @@ object AuxPaneSheets {
             setHintTextColor(AgyStyle.color(activity, R.color.agy_text_muted))
             setBackgroundResource(R.drawable.bg_card_surface)
             setPadding(AgyStyle.dp(activity, 12), AgyStyle.dp(activity, 9), AgyStyle.dp(activity, 12), AgyStyle.dp(activity, 9))
-            singleLine = true
+            setSingleLine(true)
         }
         body.addView(
             searchBox,
@@ -604,26 +606,37 @@ object AuxPaneSheets {
         onAttachArtifactComment: (LsArtifactSnapshot) -> Unit,
         onToast: (String) -> Unit
     ) {
-        val list = if (artifacts.isNotEmpty()) {
-            artifacts
-        } else if (fallbackUri.isNotBlank()) {
-            val p = AgyApiClient.fileUriToPath(fallbackUri)
-            listOf(
-                LsArtifactSnapshot(
-                    index = 0,
-                    name = p.substringAfterLast('\\').substringAfterLast('/').ifBlank { "产物文档" },
-                    absoluteUri = fallbackUri,
-                    path = p,
-                    content = ""
+        val baseList = artifacts.toMutableList()
+        var resolvedIndex = initialIndex
+        if (fallbackUri.isNotBlank()) {
+            val targetPath = AgyApiClient.fileUriToPath(fallbackUri)
+            val existingIdx = baseList.indexOfFirst {
+                it.absoluteUri.equals(fallbackUri, ignoreCase = true) ||
+                    (targetPath.isNotBlank() && AgyApiClient.fileUriToPath(it.absoluteUri).equals(targetPath, ignoreCase = true))
+            }
+            if (existingIdx >= 0) {
+                resolvedIndex = existingIdx
+            } else {
+                baseList.add(
+                    LsArtifactSnapshot(
+                        index = baseList.size,
+                        name = targetPath.substringAfterLast('\\').substringAfterLast('/').ifBlank { "产物文档" },
+                        absoluteUri = fallbackUri,
+                        path = targetPath,
+                        content = ""
+                    )
                 )
-            )
-        } else {
+                resolvedIndex = baseList.lastIndex
+            }
+        }
+        val list = baseList.toList()
+        if (list.isEmpty()) {
             onToast("当前会话暂无产物文档")
             return
         }
 
         val dialog = BottomSheetDialog(activity)
-        var selectedIdx = initialIndex.coerceIn(0, list.lastIndex)
+        var selectedIdx = resolvedIndex.coerceIn(0, list.lastIndex)
         val contentCache = HashMap<String, String>()
 
         val (root, body) = AgyStyle.createSheetShell(
@@ -727,6 +740,7 @@ object AuxPaneSheets {
         var createdByUs = false
         val inputStreamId = UUID.randomUUID().toString()
         var inputOffset = 0L
+        val inputMutex = Mutex()
         var streamHandle: LsStreamHandle? = null
         val outputBuf = StringBuilder()
 
@@ -767,9 +781,11 @@ object AuxPaneSheets {
             val tid = activeTerminalId
             if (tid.isBlank()) return
             scope.launch {
-                LsRpcClient.sendTerminalInput(ts, tid, inputStreamId, inputOffset, raw)
-                    .onSuccess { newOffset -> inputOffset = newOffset }
-                    .onFailure { err -> onToast("发送终端输入失败：${err.message}") }
+                inputMutex.withLock {
+                    LsRpcClient.sendTerminalInput(ts, tid, inputStreamId, inputOffset, raw)
+                        .onSuccess { newOffset -> inputOffset = newOffset }
+                        .onFailure { err -> onToast("发送终端输入失败：${err.message}") }
+                }
             }
         }
 
@@ -810,7 +826,7 @@ object AuxPaneSheets {
             hint = "输入命令后点击发送..."
             typeface = AgyStyle.monoRegular(activity)
             textSize = 13f
-            singleLine = true
+            setSingleLine(true)
             imeOptions = EditorInfo.IME_ACTION_SEND
             setTextColor(AgyStyle.color(activity, R.color.agy_text))
             setHintTextColor(AgyStyle.color(activity, R.color.agy_text_muted))
@@ -959,7 +975,7 @@ object AuxPaneSheets {
             hint = "/路径"
             typeface = AgyStyle.monoRegular(activity)
             textSize = 13f
-            singleLine = true
+            setSingleLine(true)
             setBackgroundResource(R.drawable.bg_card_surface)
             setPadding(AgyStyle.dp(activity, 10), AgyStyle.dp(activity, 8), AgyStyle.dp(activity, 10), AgyStyle.dp(activity, 8))
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {

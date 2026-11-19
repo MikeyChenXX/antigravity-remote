@@ -260,4 +260,21 @@ class ProtocolAndModelsTest {
         val cleaned = StepMapper.stripAnsi("\u001B[32mAGY_TERM_OK\u001B[0m\r\n")
         assertEquals("AGY_TERM_OK\n", cleaned)
     }
+
+    @Test
+    fun sidecarStatusAndDeltaAgentFrame_matchProtoEnumsAndOmittedFields() {
+        val runningNum = LsSidecarItem("sc1", "Auto", "", "1", 0, "", "", false, "")
+        val stoppedNum = LsSidecarItem("sc2", "Auto", "", "2", 0, "", "", false, "")
+        val runningEnum = LsSidecarItem("sc3", "Auto", "", "SIDECAR_STATUS_RUNNING", 0, "", "", false, "")
+        assertTrue(runningNum.isRunning)
+        assertFalse(stoppedNum.isRunning)
+        assertTrue(runningEnum.isRunning)
+
+        val deltaWithoutMain = JSONObject("""{"artifactSnapshotsUpdate":{"totalLength":1,"indices":[0],"artifactSnapshots":[{"artifactName":"plan.md"}]}}""")
+        val frame = LsRpcClient.parseAgentStateFrame("cid-1", deltaWithoutMain)
+        assertFalse(frame.hasMainTrajectoryUpdate)
+        assertEquals("", frame.status)
+        assertFalse(frame.fullyIdle)
+        assertEquals(1, frame.artifactUpdates.size)
+    }
 }

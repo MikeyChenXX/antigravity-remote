@@ -200,4 +200,64 @@ class ProtocolAndModelsTest {
         assertNotNull(capturedError)
         assertTrue(capturedError!!.contains("stream closed"))
     }
+
+    @Test
+    fun extractPendingInteractions_detectsWaitingStepEvenWhenWaitingStepsEmpty() {
+        val waitingRaw = JSONObject(
+            """
+            {
+              "type": "CORTEX_STEP_TYPE_RUN_COMMAND",
+              "status": "CORTEX_STEP_STATUS_WAITING",
+              "requestedInteraction": {
+                "permission": {
+                  "resource": { "action": "command", "target": "git status" },
+                  "actionDescription": "Run git status",
+                  "reason": "Inspect working tree",
+                  "shellName": "pwsh"
+                }
+              }
+            }
+            """.trimIndent()
+        )
+        val step = LsRpcClient.parseStep(waitingRaw, 4)
+        val found = StepMapper.extractPendingInteractions(
+            trajectoryId = "traj-1",
+            steps = listOf(step),
+            explicitWaitingSteps = emptyList()
+        )
+        assertEquals(1, found.size)
+        val perm = found[0] as PendingInteraction.Permission
+        assertEquals(4, perm.stepIndex)
+        assertEquals("traj-1", perm.trajectoryId)
+        assertEquals("git status", perm.target)
+
+        // Deduplicates when present in both steps and explicitWaitingSteps
+        val deduped = StepMapper.extractPendingInteractions(
+            trajectoryId = "traj-1",
+            steps = listOf(step),
+            explicitWaitingSteps = listOf(step)
+        )
+        assertEquals(1, deduped.size)
+    }
+
+    @Test
+    fun revertBoundary_computesKMinusOneAndGuardsZero() {
+        assertNull(StepMapper.computeRevertTargetIndex(0))
+        assertEquals(0, StepMapper.computeRevertTargetIndex(1))
+        assertEquals(3, StepMapper.computeRevertTargetIndex(4))
+    }
+
+    @Test
+    fun unifiedDiffAndAnsiStrip_workCleanly() {
+        val diff = StepMapper.computeUnifiedDiff(
+            original = "line1\nline2\nline3",
+            modified = "line1\nline2_changed\nline3\nline4"
+        )
+        assertTrue(diff.contains("-line2"))
+        assertTrue(diff.contains("+line2_changed"))
+        assertTrue(diff.contains("+line4"))
+
+        val cleaned = StepMapper.stripAnsi("\u001B[32mAGY_TERM_OK\u001B[0m\r\n")
+        assertEquals("AGY_TERM_OK\n", cleaned)
+    }
 }

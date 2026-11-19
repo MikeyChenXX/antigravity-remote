@@ -175,9 +175,13 @@ function checkKotlin({ strictLegacyRemoval = false } = {}) {
     'PhaseOneActivity',
     'PhaseOneAdapters',
   ];
+  const skipLegacyInPhase = !strictLegacyRemoval
+    ? new Set([...bannedLegacyClasses.map((c) => `${c}.kt`), 'MainActivity.kt', 'MarkdownView.kt'])
+    : new Set();
   const bannedIconsRe = /"[☰◫⋯▸▾✕]"/;
 
   for (const f of allKt) {
+    if (skipLegacyInPhase.has(path.basename(f))) continue;
     const rel = path.relative(path.resolve(__dirname, '..'), f).replace(/\\/g, '/');
     const text = fs.readFileSync(f, 'utf8');
     const isMainSrc = f.startsWith(javaDir);

@@ -1,9 +1,9 @@
 diff --git a/cmd/agy-pc/engine.go b/cmd/agy-pc/engine.go
 new file mode 100644
-index 0000000..66bc2c6
+index 0000000..d1099eb
 --- /dev/null
 +++ b/cmd/agy-pc/engine.go
-@@ -0,0 +1,916 @@
+@@ -0,0 +1,926 @@
 +package main
 +
 +import (
@@ -36,8 +36,9 @@ index 0000000..66bc2c6
 +)
 +
 +type pcEngine struct {
-+	cfg       *config.Config
-+	localPort int
++	cfg             *config.Config
++	localPort       int
++	noLaunchDesktop bool
 +
 +	creds         *auth.Credentials
 +	sessions      *auth.SessionStore
@@ -72,7 +73,7 @@ index 0000000..66bc2c6
 +	lsReloadCh   chan struct{}
 +}
 +
-+func newPCEngine(cfg *config.Config, localPort int) (*pcEngine, error) {
++func newPCEngine(cfg *config.Config, localPort int, noLaunchDesktop bool) (*pcEngine, error) {
 +	creds, _, err := auth.LoadOrCreateCredentials(cfg.Path("credentials.json"), os.Getenv("AGY_PASSWORD"))
 +	if err != nil {
 +		return nil, err
@@ -88,20 +89,21 @@ index 0000000..66bc2c6
 +
 +	ctx, cancel := context.WithCancel(context.Background())
 +	eng := &pcEngine{
-+		cfg:          cfg,
-+		localPort:    localPort,
-+		creds:        creds,
-+		sessions:     sessions,
-+		replay:       coordclient.NewReplayCache(),
-+		uploader:     upload.New(upload.Options{WorkspaceRoot: cfg.EffectiveWorkspaceRoot(), TTL: upload.DefaultTTL}),
-+		tracker:      patches.NewTracker(),
-+		tunnelState:  "stopped",
-+		lsState:      "waiting",
-+		ctx:          ctx,
-+		cancel:       cancel,
-+		wakeCh:       make(chan struct{}, 1),
-+		tunnelSyncCh: make(chan struct{}, 4),
-+		lsReloadCh:   make(chan struct{}, 4),
++		cfg:             cfg,
++		localPort:       localPort,
++		noLaunchDesktop: noLaunchDesktop,
++		creds:           creds,
++		sessions:        sessions,
++		replay:          coordclient.NewReplayCache(),
++		uploader:        upload.New(upload.Options{WorkspaceRoot: cfg.EffectiveWorkspaceRoot(), TTL: upload.DefaultTTL}),
++		tracker:         patches.NewTracker(),
++		tunnelState:     "stopped",
++		lsState:         "waiting",
++		ctx:             ctx,
++		cancel:          cancel,
++		wakeCh:          make(chan struct{}, 1),
++		tunnelSyncCh:    make(chan struct{}, 4),
++		lsReloadCh:      make(chan struct{}, 4),
 +	}
 +
 +	eng.authenticator = auth.New(auth.Options{
@@ -651,8 +653,15 @@ index 0000000..66bc2c6
 +	return true
 +}
 +
++func (e *pcEngine) shouldAutoLaunchDesktop(launchedOnce bool) bool {
++	if launchedOnce || e.noLaunchDesktop || os.Getenv("AGY_NO_LAUNCH_DESKTOP") == "1" {
++		return false
++	}
++	return true
++}
++
 +func (e *pcEngine) runLSSupervisor() {
-+	launchedOnce := false
++	launchedOnce := e.noLaunchDesktop
 +	for {
 +		if e.ctx.Err() != nil {
 +			return
@@ -682,7 +691,7 @@ index 0000000..66bc2c6
 +			e.lsPort = 0
 +			e.mu.Unlock()
 +
-+			if !launchedOnce && os.Getenv("AGY_NO_LAUNCH_DESKTOP") != "1" {
++			if e.shouldAutoLaunchDesktop(launchedOnce) {
 +				launchedOnce = true
 +				_ = lsproc.LaunchDesktopApp()
 +				if waited, werr := lsproc.WaitForMatching(e.ctx, 45*time.Second, lsproc.Filter{}, nil); werr == nil {
@@ -700,6 +709,7 @@ index 0000000..66bc2c6
 +			continue
 +		}
 +
++		launchedOnce = true
 +		e.serveLanguageServer(inst)
 +	}
 +}
@@ -922,10 +932,10 @@ index 0000000..66bc2c6
 +}
 diff --git a/cmd/agy-pc/main.go b/cmd/agy-pc/main.go
 new file mode 100644
-index 0000000..a725ddd
+index 0000000..bac3ccf
 --- /dev/null
 +++ b/cmd/agy-pc/main.go
-@@ -0,0 +1,152 @@
+@@ -0,0 +1,178 @@
 +package main
 +
 +import (
@@ -950,10 +960,34 @@ index 0000000..a725ddd
 +
 +var version = "3.0.0"
 +
++type startupOptions struct {
++	autoStarted     bool
++	noLaunchDesktop bool
++}
++
++func parseStartupOptions(args []string, envNoLaunch string) startupOptions {
++	var opts startupOptions
++	if strings.TrimSpace(envNoLaunch) == "1" {
++		opts.noLaunchDesktop = true
++	}
++	for _, raw := range args {
++		switch strings.ToLower(strings.TrimSpace(raw)) {
++		case systray.AutoStartArg, "-autostart":
++			opts.autoStarted = true
++			opts.noLaunchDesktop = true
++		case "--no-launch-desktop", "-no-launch-desktop":
++			opts.noLaunchDesktop = true
++		}
++	}
++	return opts
++}
++
 +func main() {
 +	if lsproc.RunBrowserShimIfInvoked() {
 +		return
 +	}
++
++	opts := parseStartupOptions(os.Args[1:], os.Getenv("AGY_NO_LAUNCH_DESKTOP"))
 +
 +	cfg, err := config.Load()
 +	if err != nil {
@@ -972,12 +1006,14 @@ index 0000000..a725ddd
 +	controlURLPath := cfg.Path("control-url.txt")
 +	releaseSingleton, alreadyRunning, existingURL := systray.AcquireSingleton(controlURLPath)
 +	if alreadyRunning {
-+		if existingURL != "" {
++		if existingURL != "" && !opts.autoStarted {
 +			openBrowser(existingURL)
 +		}
 +		return
 +	}
 +	defer releaseSingleton()
++
++	_ = systray.SyncAutoStartCommand()
 +
 +	ln, err := net.Listen("tcp", "127.0.0.1:0")
 +	if err != nil {
@@ -988,7 +1024,7 @@ index 0000000..a725ddd
 +	_ = os.WriteFile(controlURLPath, []byte(controlURL+"\n"), 0o600)
 +	defer func() { _ = os.Remove(controlURLPath) }()
 +
-+	engine, err := newPCEngine(cfg, localPort)
++	engine, err := newPCEngine(cfg, localPort, opts.noLaunchDesktop)
 +	if err != nil {
 +		os.Exit(1)
 +	}
@@ -1077,6 +1113,92 @@ index 0000000..a725ddd
 +		cmd = exec.Command("xdg-open", rawURL)
 +	}
 +	_ = cmd.Start()
++}
+diff --git a/cmd/agy-pc/main_test.go b/cmd/agy-pc/main_test.go
+new file mode 100644
+index 0000000..8030a9e
+--- /dev/null
++++ b/cmd/agy-pc/main_test.go
+@@ -0,0 +1,80 @@
++package main
++
++import "testing"
++
++func TestParseStartupOptions(t *testing.T) {
++	cases := []struct {
++		name        string
++		args        []string
++		envNoLaunch string
++		want        startupOptions
++	}{
++		{
++			name: "default manual launch",
++			args: nil,
++			want: startupOptions{autoStarted: false, noLaunchDesktop: false},
++		},
++		{
++			name: "autostart flag",
++			args: []string{"--autostart"},
++			want: startupOptions{autoStarted: true, noLaunchDesktop: true},
++		},
++		{
++			name: "single dash autostart flag",
++			args: []string{"-autostart"},
++			want: startupOptions{autoStarted: true, noLaunchDesktop: true},
++		},
++		{
++			name: "uppercase autostart flag with spaces",
++			args: []string{" --AUTOSTART "},
++			want: startupOptions{autoStarted: true, noLaunchDesktop: true},
++		},
++		{
++			name: "explicit no-launch-desktop flag",
++			args: []string{"--no-launch-desktop"},
++			want: startupOptions{autoStarted: false, noLaunchDesktop: true},
++		},
++		{
++			name:        "env AGY_NO_LAUNCH_DESKTOP=1",
++			args:        nil,
++			envNoLaunch: "1",
++			want:        startupOptions{autoStarted: false, noLaunchDesktop: true},
++		},
++		{
++			name: "unknown flags ignored",
++			args: []string{"--foo", "bar", "-no-launch-desktop"},
++			want: startupOptions{autoStarted: false, noLaunchDesktop: true},
++		},
++	}
++
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			got := parseStartupOptions(tc.args, tc.envNoLaunch)
++			if got != tc.want {
++				t.Fatalf("parseStartupOptions(%v, %q) = %+v, want %+v", tc.args, tc.envNoLaunch, got, tc.want)
++			}
++		})
++	}
++}
++
++func TestShouldAutoLaunchDesktop(t *testing.T) {
++	t.Setenv("AGY_NO_LAUNCH_DESKTOP", "")
++
++	manualEngine := &pcEngine{noLaunchDesktop: false}
++	if !manualEngine.shouldAutoLaunchDesktop(false) {
++		t.Fatal("expected manual launch with launchedOnce=false to allow auto launch")
++	}
++	if manualEngine.shouldAutoLaunchDesktop(true) {
++		t.Fatal("expected launchedOnce=true to suppress auto launch")
++	}
++
++	autostartEngine := &pcEngine{noLaunchDesktop: true}
++	if autostartEngine.shouldAutoLaunchDesktop(false) {
++		t.Fatal("expected noLaunchDesktop=true to suppress auto launch")
++	}
++
++	t.Setenv("AGY_NO_LAUNCH_DESKTOP", "1")
++	if manualEngine.shouldAutoLaunchDesktop(false) {
++		t.Fatal("expected AGY_NO_LAUNCH_DESKTOP=1 to suppress auto launch")
++	}
 +}
 diff --git a/cmd/agy-server/doctor.go b/cmd/agy-server/doctor.go
 index 6c68952..8e9e4bf 100644
@@ -2981,10 +3103,10 @@ index 6824216..d76a4ea 100644
  @media (pointer: coarse) {
 diff --git a/internal/systray/autostart_other.go b/internal/systray/autostart_other.go
 new file mode 100644
-index 0000000..0bde111
+index 0000000..9885bc3
 --- /dev/null
 +++ b/internal/systray/autostart_other.go
-@@ -0,0 +1,7 @@
+@@ -0,0 +1,10 @@
 +//go:build !windows
 +
 +package systray
@@ -2992,12 +3114,15 @@ index 0000000..0bde111
 +func IsAutoStartEnabled() bool { return false }
 +
 +func SetAutoStartEnabled(_ bool) error { return nil }
++
++// SyncAutoStartCommand is a no-op on non-Windows platforms.
++func SyncAutoStartCommand() error { return nil }
 diff --git a/internal/systray/autostart_windows.go b/internal/systray/autostart_windows.go
 new file mode 100644
-index 0000000..f18805c
+index 0000000..b41a98b
 --- /dev/null
 +++ b/internal/systray/autostart_windows.go
-@@ -0,0 +1,65 @@
+@@ -0,0 +1,123 @@
 +//go:build windows
 +
 +package systray
@@ -3024,14 +3149,14 @@ index 0000000..f18805c
 +	defer k.Close()
 +
 +	val, _, err := k.GetStringValue(runValueName)
-+	if err != nil || strings.TrimSpace(val) == "" {
++	if err != nil {
 +		return false
 +	}
 +	exe, err := os.Executable()
 +	if err != nil {
-+		return true
++		return strings.TrimSpace(val) != ""
 +	}
-+	return strings.Contains(strings.ToLower(val), strings.ToLower(exe))
++	return commandMatchesExecutable(val, exe)
 +}
 +
 +// SetAutoStartEnabled writes or deletes the HKCU Run startup value for the current user.
@@ -3061,7 +3186,155 @@ index 0000000..f18805c
 +		return err
 +	}
 +	defer k.Close()
-+	return k.SetStringValue(runValueName, fmt.Sprintf(`"%s"`, exe))
++	return k.SetStringValue(runValueName, formatAutoStartCommand(exe))
++}
++
++// SyncAutoStartCommand upgrades an existing HKCU Run entry for this executable
++// to include AutoStartArg if it was created before the flag was introduced.
++func SyncAutoStartCommand() error {
++	exe, err := os.Executable()
++	if err != nil || strings.TrimSpace(exe) == "" {
++		return err
++	}
++
++	k, err := registry.OpenKey(registry.CURRENT_USER, runRegPath, registry.QUERY_VALUE|registry.SET_VALUE)
++	if err != nil {
++		if err == registry.ErrNotExist {
++			return nil
++		}
++		return err
++	}
++	defer k.Close()
++
++	val, _, err := k.GetStringValue(runValueName)
++	if err != nil {
++		if err == registry.ErrNotExist {
++			return nil
++		}
++		return err
++	}
++	if !needsAutoStartCommandUpgrade(val, exe) {
++		return nil
++	}
++	return k.SetStringValue(runValueName, formatAutoStartCommand(exe))
++}
++
++func formatAutoStartCommand(exe string) string {
++	return fmt.Sprintf(`"%s" %s`, exe, AutoStartArg)
++}
++
++func commandMatchesExecutable(val, exe string) bool {
++	if strings.TrimSpace(val) == "" {
++		return false
++	}
++	if strings.TrimSpace(exe) == "" {
++		return true
++	}
++	return strings.Contains(strings.ToLower(val), strings.ToLower(exe))
++}
++
++func commandHasArg(val, arg string) bool {
++	for _, field := range strings.Fields(val) {
++		cleaned := strings.Trim(field, `"`)
++		if strings.EqualFold(cleaned, arg) {
++			return true
++		}
++	}
++	return false
++}
++
++func needsAutoStartCommandUpgrade(val, exe string) bool {
++	return commandMatchesExecutable(val, exe) && !commandHasArg(val, AutoStartArg)
++}
+diff --git a/internal/systray/autostart_windows_test.go b/internal/systray/autostart_windows_test.go
+new file mode 100644
+index 0000000..04f0fe2
+--- /dev/null
++++ b/internal/systray/autostart_windows_test.go
+@@ -0,0 +1,84 @@
++//go:build windows
++
++package systray
++
++import "testing"
++
++func TestFormatAutoStartCommand(t *testing.T) {
++	cases := []struct {
++		exe  string
++		want string
++	}{
++		{
++			exe:  `D:\Antigravity远程\desktop\bin\AntigravityRemote.exe`,
++			want: `"D:\Antigravity远程\desktop\bin\AntigravityRemote.exe" --autostart`,
++		},
++		{
++			exe:  `C:\Program Files\Antigravity Remote\AntigravityRemote.exe`,
++			want: `"C:\Program Files\Antigravity Remote\AntigravityRemote.exe" --autostart`,
++		},
++	}
++	for _, tc := range cases {
++		if got := formatAutoStartCommand(tc.exe); got != tc.want {
++			t.Fatalf("formatAutoStartCommand(%q) = %q, want %q", tc.exe, got, tc.want)
++		}
++	}
++}
++
++func TestCommandMatchesExecutable(t *testing.T) {
++	exe := `D:\Antigravity远程\desktop\bin\AntigravityRemote.exe`
++	if commandMatchesExecutable("", exe) {
++		t.Fatal("expected empty value not to match")
++	}
++	if commandMatchesExecutable("   ", exe) {
++		t.Fatal("expected whitespace value not to match")
++	}
++	if !commandMatchesExecutable(`"d:\antigravity远程\desktop\bin\antigravityremote.exe"`, exe) {
++		t.Fatal("expected case-insensitive executable match")
++	}
++	if !commandMatchesExecutable(`"D:\Antigravity远程\desktop\bin\AntigravityRemote.exe" --autostart`, exe) {
++		t.Fatal("expected command with --autostart to match")
++	}
++	if !commandMatchesExecutable(`"C:\Some\Other.exe"`, "") {
++		t.Fatal("expected non-empty command to match when exe is empty")
++	}
++	if commandMatchesExecutable(`"C:\Other\AntigravityRemote.exe"`, exe) {
++		t.Fatal("expected different directory not to match")
++	}
++}
++
++func TestCommandHasArg(t *testing.T) {
++	cases := []struct {
++		val  string
++		arg  string
++		want bool
++	}{
++		{`"C:\Program Files\Antigravity Remote\AntigravityRemote.exe" --autostart`, AutoStartArg, true},
++		{`"D:\Antigravity远程\desktop\bin\AntigravityRemote.exe" --AUTOSTART`, AutoStartArg, true},
++		{`"D:\Antigravity远程\desktop\bin\AntigravityRemote.exe" "--autostart"`, AutoStartArg, true},
++		{`"D:\Antigravity远程\desktop\bin\AntigravityRemote.exe"`, AutoStartArg, false},
++		{`"D:\Antigravity远程\desktop\bin\AntigravityRemote.exe" --autostart-extra`, AutoStartArg, false},
++		{``, AutoStartArg, false},
++	}
++	for _, tc := range cases {
++		if got := commandHasArg(tc.val, tc.arg); got != tc.want {
++			t.Fatalf("commandHasArg(%q, %q) = %v, want %v", tc.val, tc.arg, got, tc.want)
++		}
++	}
++}
++
++func TestNeedsAutoStartCommandUpgrade(t *testing.T) {
++	exe := `D:\Antigravity远程\desktop\bin\AntigravityRemote.exe`
++	if !needsAutoStartCommandUpgrade(`"D:\Antigravity远程\desktop\bin\AntigravityRemote.exe"`, exe) {
++		t.Fatal("expected legacy command without --autostart to need upgrade")
++	}
++	if needsAutoStartCommandUpgrade(`"D:\Antigravity远程\desktop\bin\AntigravityRemote.exe" --autostart`, exe) {
++		t.Fatal("expected command with --autostart not to need upgrade")
++	}
++	if needsAutoStartCommandUpgrade(`"C:\Other\AntigravityRemote.exe"`, exe) {
++		t.Fatal("expected non-matching executable not to need upgrade")
++	}
++	if needsAutoStartCommandUpgrade("", exe) {
++		t.Fatal("expected empty value not to need upgrade")
++	}
 +}
 diff --git a/internal/systray/singleton_other.go b/internal/systray/singleton_other.go
 new file mode 100644
@@ -3639,11 +3912,15 @@ index 0000000..2ecaf7d
 +}
 diff --git a/internal/systray/types.go b/internal/systray/types.go
 new file mode 100644
-index 0000000..56b45ad
+index 0000000..42d3d96
 --- /dev/null
 +++ b/internal/systray/types.go
-@@ -0,0 +1,20 @@
+@@ -0,0 +1,24 @@
 +package systray
++
++// AutoStartArg is passed via Windows HKCU Run so boot-time launches stay silent
++// and do not auto-launch the Antigravity desktop application.
++const AutoStartArg = "--autostart"
 +
 +// State drives the tray tooltip and context menu labels.
 +type State struct {
@@ -3951,7 +4228,7 @@ index 0000000..4b25cb1
 +}
 diff --git a/internal/ui/pc_panel_test.go b/internal/ui/pc_panel_test.go
 new file mode 100644
-index 0000000..3520ddb
+index 0000000..8d767ac
 --- /dev/null
 +++ b/internal/ui/pc_panel_test.go
 @@ -0,0 +1,70 @@
@@ -3969,7 +4246,7 @@ index 0000000..3520ddb
 +		Version:   "3.0.0",
 +		LocalPort: 54321,
 +		Status: func() PCStatusSnapshot {
-+			return PCStatusSnapshot{LoggedIn: false, ServerAddr: "47.118.28.43:51821"}
++			return PCStatusSnapshot{LoggedIn: false, ServerAddr: "203.0.113.10:51821"}
 +		},
 +		Login: func(req PCLoginRequest) (PCStatusSnapshot, error) {
 +			if req.AutoStart == nil || !*req.AutoStart {
@@ -4015,7 +4292,7 @@ index 0000000..3520ddb
 +	}
 +
 +	// Valid loopback login POST
-+	loginReq := httptest.NewRequest(http.MethodPost, "/api/pc/login", strings.NewReader(`{"serverAddr":"47.118.28.43:51821","username":"alice","password":"secret-password","autoStart":true}`))
++	loginReq := httptest.NewRequest(http.MethodPost, "/api/pc/login", strings.NewReader(`{"serverAddr":"203.0.113.10:51821","username":"alice","password":"secret-password","autoStart":true}`))
 +	loginReq.Host = "127.0.0.1:54321"
 +	loginReq.Header.Set("Origin", "http://127.0.0.1:54321")
 +	loginReq.Header.Set("Sec-Fetch-Site", "same-origin")
@@ -4027,7 +4304,7 @@ index 0000000..3520ddb
 +}
 diff --git a/internal/ui/templates/pc_panel.html b/internal/ui/templates/pc_panel.html
 new file mode 100644
-index 0000000..e2f8b84
+index 0000000..fba50cb
 --- /dev/null
 +++ b/internal/ui/templates/pc_panel.html
 @@ -0,0 +1,417 @@
@@ -4152,7 +4429,7 @@ index 0000000..e2f8b84
 +        <form id="login-form">
 +          <div class="field">
 +            <label for="coord-server">中继服务器地址（ECS IP:端口）</label>
-+            <input id="coord-server" type="text" placeholder="例如 47.118.28.43:51821" required />
++            <input id="coord-server" type="text" required />
 +          </div>
 +          <div class="field">
 +            <label for="username">账号</label>

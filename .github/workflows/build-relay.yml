@@ -1,0 +1,39 @@
+name: Build ECS Relay (agy-coord)
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'relay/**'
+      - '.github/workflows/build-relay.yml'
+
+jobs:
+  build-relay:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.24.x'
+
+      - name: Run agy-coord tests
+        working-directory: relay/agy-coord
+        run: go test -v ./...
+
+      - name: Build Linux amd64 and arm64 binaries
+        working-directory: relay/agy-coord
+        run: |
+          mkdir -p "${GITHUB_WORKSPACE}/relay-dist"
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" -o "${GITHUB_WORKSPACE}/relay-dist/agy-coord-linux-amd64" .
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags="-s -w" -o "${GITHUB_WORKSPACE}/relay-dist/agy-coord-linux-arm64" .
+          (cd "${GITHUB_WORKSPACE}/relay-dist" && sha256sum agy-coord-linux-amd64 agy-coord-linux-arm64 > SHA256SUMS.txt)
+
+      - name: Upload relay artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: agy-coord-linux
+          path: relay-dist/
+          retention-days: 30

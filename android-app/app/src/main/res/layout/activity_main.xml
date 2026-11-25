@@ -188,7 +188,6 @@
                         android:layout_height="wrap_content"
                         android:background="@drawable/bg_card_subtle"
                         android:fontFamily="@font/jetbrains_mono"
-                        android:hint="47.118.28.43:51821"
                         android:importantForAutofill="no"
                         android:inputType="textUri"
                         android:paddingHorizontal="14dp"

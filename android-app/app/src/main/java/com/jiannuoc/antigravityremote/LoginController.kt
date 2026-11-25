@@ -33,7 +33,11 @@ class LoginController(
 
     init {
         usernameInput.setText(SecureConfigStore.loadLastUsername(activity))
-        serverInput.setText(SecureConfigStore.loadLastServerAddr(activity))
+        val lastServer = SecureConfigStore.loadLastServerAddr(activity)
+        serverInput.setText(lastServer)
+        if (lastServer.isBlank()) {
+            advancedServerPanel.visibility = View.VISIBLE
+        }
 
         togglePwdBtn.setOnClickListener {
             passwordVisible = !passwordVisible

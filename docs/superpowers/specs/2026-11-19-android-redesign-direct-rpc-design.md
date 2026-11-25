@@ -95,7 +95,7 @@ Codex 在提交 `9179475` 中验证了只读直连 ConnectRPC 查看器（`Phase
 
 ## 6. UI 与交互规范（已与用户原型确认）
 
-视觉与交互严格遵循已确认原型 [antigravity-android-redesign-preview.html](file:///C:/Users/陈荐锘/.gemini/antigravity/brain/3595c31e-5863-4a0c-b951-98380c1eb293/antigravity-android-redesign-preview.html) 及用户补充要求：
+视觉与交互严格遵循已确认的 Android 重设计原型及用户补充要求：
 
 ### 6.1 视觉令牌与字体系统
 - **色板（PC Antigravity 浅色石墨中性）**：

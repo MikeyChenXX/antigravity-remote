@@ -1,5 +1,6 @@
 import Foundation
 import TunnelCore
+import UIKit
 
 struct TunnelConfigModel: Codable {
     var endpoint: String
@@ -55,7 +56,7 @@ final class TunnelController: ObservableObject {
     private var manager: TunnelcoreManager?
 
     init() {
-        self.savedServerAddr = UserDefaults.standard.string(forKey: "agy_last_coord_server") ?? "47.118.28.43:51821"
+        self.savedServerAddr = UserDefaults.standard.string(forKey: "agy_last_coord_server") ?? ""
         if let saved = KeychainHelper.loadConfig() {
             hasConfig = true
             startFromJSON(saved)
@@ -140,8 +141,9 @@ final class TunnelController: ObservableObject {
                 return false
             }
 
-            let launchStr = (try? mgr.buildLaunchURL("")) ?? resolvedURL.absoluteString
-            let launchURL = URL(string: launchStr) ?? resolvedURL
+            var launchErr: NSError?
+            let launchStr = mgr.buildLaunchURL("", error: &launchErr)
+            let launchURL = (launchErr == nil && !launchStr.isEmpty) ? (URL(string: launchStr) ?? resolvedURL) : resolvedURL
 
             try KeychainHelper.saveConfig(trimmed)
             self.manager = mgr
@@ -231,8 +233,12 @@ final class TunnelController: ObservableObject {
             if port > 0 {
                 socksPort = port
             }
-            if isAccountMode, let ssoStr = try? mgr.buildLaunchURL(""), let u = URL(string: ssoStr) {
-                initialLoadURL = u
+            if isAccountMode {
+                var launchErr: NSError?
+                let ssoStr = mgr.buildLaunchURL("", error: &launchErr)
+                if launchErr == nil, !ssoStr.isEmpty, let u = URL(string: ssoStr) {
+                    initialLoadURL = u
+                }
             }
             isRunning = true
             lastError = nil
@@ -257,8 +263,7 @@ final class TunnelController: ObservableObject {
         manager = nil
         if acct, let mgr {
             Task.detached(priority: .utility) {
-                var err: NSError?
-                _ = mgr.logoutAccount(&err)
+                try? mgr.logoutAccount()
             }
         } else {
             mgr?.stop()

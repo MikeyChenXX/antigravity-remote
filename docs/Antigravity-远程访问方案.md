@@ -351,7 +351,7 @@ setx JETSKI_LS_PORT 58380
 ```bat
 @echo off
 set JETSKI_LS_PORT=58380
-start "" "C:\Users\陈荐锘\AppData\Local\Programs\antigravity\Antigravity.exe"
+start "" "%USERPROFILE%\AppData\Local\Programs\antigravity\Antigravity.exe"
 ```
 
 启动后，在电脑浏览器打开 `https://127.0.0.1:58380/`，确认能看到 Antigravity UI。  
@@ -551,7 +551,7 @@ VPS 的 Caddy 仍然反代 `http://127.0.0.1:15831`（同上，`header_up Host l
     "Stop": [
       {
         "type": "command",
-        "command": "C:\\Users\\陈荐锘\\AppData\\Local\\AntigravityRemote\\notify.cmd"
+        "command": "%USERPROFILE%\\AppData\\Local\\AntigravityRemote\\notify.cmd"
       }
     ]
   }
@@ -873,10 +873,10 @@ UI 通过 `plugin://<plugin>--<sidecar>-<port>/?token=...` 加载这些页面。
 
 ### 14.1 本机关键路径
 
-- 安装目录：`C:\Users\陈荐锘\AppData\Local\Programs\antigravity`
+- 安装目录：`%USERPROFILE%\AppData\Local\Programs\antigravity`
 - 语言服务器：`resources\bin\language_server.exe`
-- 应用数据：`C:\Users\陈荐锘\.gemini\antigravity`
-- 日志：`C:\Users\陈荐锘\AppData\Roaming\Antigravity\logs\language_server.log`
+- 应用数据：`%USERPROFILE%\.gemini\antigravity`
+- 日志：`%USERPROFILE%\AppData\Roaming\Antigravity\logs\language_server.log`
 - UI 端口示例：`https://127.0.0.1:58380/`（以实际为准）
 
 ### 14.2 只读验证命令

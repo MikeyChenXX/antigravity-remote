@@ -336,9 +336,8 @@ function checkKotlin({ strictLegacyRemoval = false } = {}) {
 
 // 4. Verify ConnectRPC method names against proto_surface.json if available
 function checkRpcContracts() {
-  const surfacePath =
-    'C:\\Users\\陈荐锘\\.gemini\\antigravity\\brain\\3595c31e-5863-4a0c-b951-98380c1eb293\\scratch\\proto_surface.json';
-  if (!fs.existsSync(surfacePath)) {
+  const surfacePath = process.env.AGY_PROTO_SURFACE_PATH || '';
+  if (!surfacePath || !fs.existsSync(surfacePath)) {
     warnings.push('proto_surface.json not found; skipping RPC surface check');
     return;
   }

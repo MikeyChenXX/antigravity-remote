@@ -91,6 +91,12 @@ object TunnelRepository {
         withContext(Dispatchers.IO) {
             val cleanServer = serverAddr.trim().ifEmpty { SecureConfigStore.DEFAULT_COORD_SERVER }
             val cleanUser = username.trim()
+            if (cleanServer.isEmpty()) {
+                return@withContext currentState.copy(
+                    hasConfig = false,
+                    lastError = "请填写协调服务器地址（IP:51821）。"
+                )
+            }
             if (cleanUser.isEmpty() || password.isEmpty()) {
                 return@withContext currentState.copy(
                     hasConfig = false,

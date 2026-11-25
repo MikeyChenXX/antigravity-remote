@@ -23,8 +23,9 @@ jobs:
         shell: pwsh
         run: |
           git -c core.autocrlf=false clone https://github.com/AFSlayer/antigravity-server.git "${env:RUNNER_TEMP}\agy-src"
+          git -C "${env:RUNNER_TEMP}\agy-src" config core.autocrlf false
           git -C "${env:RUNNER_TEMP}\agy-src" -c core.autocrlf=false checkout c431d4a
-          git -C "${env:RUNNER_TEMP}\agy-src" apply "${env:GITHUB_WORKSPACE}\desktop\patches\agy-server-v3.patch"
+          git -C "${env:RUNNER_TEMP}\agy-src" -c core.autocrlf=false apply "${env:GITHUB_WORKSPACE}\desktop\patches\agy-server-v3.patch"
 
       - name: Run Go unit and E2E tests
         shell: pwsh

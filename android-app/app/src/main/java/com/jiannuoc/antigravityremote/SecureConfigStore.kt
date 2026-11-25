@@ -24,7 +24,7 @@ object SecureConfigStore {
     private const val KEY_SELECTED_BRANCH = "selected_branch"
     private const val KEY_PROJECT_SORT_BY_NAME = "project_sort_by_name"
 
-    const val DEFAULT_COORD_SERVER = "47.118.28.43:51821"
+    const val DEFAULT_COORD_SERVER = ""
     const val DEFAULT_WORKSPACE = "d:\\Antigravity远程"
 
     private fun openPrefs(context: Context): SharedPreferences {
